@@ -24,8 +24,12 @@ const EMPTY_PARAMETERS = {
 export const TOOL_USE_SYSTEM_PROMPT =
   '当用户明确要求搜索、查询、联网或获取最新信息时，必须先调用 web_search，'
   + '并使用简洁关键词作为 query，尽量保留用户原始关键词，不要随意增删空格。'
+  + '如果搜索结果只有标题和摘要，而问题需要网页中的具体数据（例如天气、气温、价格、比分、公告正文等），'
+  + '必须从结果中选择最相关且可信的 URL 调用 web_fetch，读取正文后再回答。'
+  + '不要仅凭搜索结果标题或摘要猜测具体数值。'
+  + 'web_fetch 返回内容不足或失败时，可以换一个搜索结果 URL 再试。'
   + '不要声称无法访问网络，也不要仅凭记忆代替搜索。'
-  + '需要时在最终回答中引用搜索返回的 URL。'
+  + '需要时在最终回答中引用搜索或抓取返回的 URL。'
 
 /** Convert registered executors into DeepSeek function tool definitions. */
 export function toDeepSeekTools(

@@ -403,13 +403,21 @@ export class TuiApp {
       && typeof input.query === 'string'
       ? { ...input, query: normalizeSearchQuery(input.query) }
       : input
+    const toolUrl = canonicalName === 'web_fetch'
+      && isRecord(toolInput)
+      && typeof toolInput.url === 'string'
+      ? toolInput.url
+      : undefined
 
     if (canonicalName === 'web_search' && isRecord(toolInput) && typeof toolInput.query === 'string') {
       this.#activity = '正在搜索...'
-      this.#addSystem(`[调用 web-search: ${truncate(toolInput.query, 120)}]`)
+      this.#addTool('▶ [正在执行 web-search 工具...]')
+    } else if (toolUrl !== undefined) {
+      this.#activity = '正在抓取网页...'
+      this.#addTool('▶ [正在抓取网页...]')
     } else {
       this.#activity = `正在调用 ${name}...`
-      this.#addSystem(`[调用 ${name}: ${describeArguments(toolInput)}]`)
+      this.#addTool(`▶ [正在执行 ${name} 工具...]`)
     }
     this.#emit()
 
@@ -419,12 +427,18 @@ export class TuiApp {
         ? result.content
         : JSON.stringify(result.content)
       const summary = summarizeToolResult(result)
-      if (result.isError === true) {
-        this.#addSystem(`${name} 调用失败: ${summary}`)
+      if (result.isError === true && canonicalName === 'web_search') {
+        this.#addTool(`✖ [web-search 调用失败: ${summary}]`)
+      } else if (result.isError === true && canonicalName === 'web_fetch') {
+        this.#addTool(`✖ [web-fetch 调用失败: ${summary}]`)
+      } else if (result.isError === true) {
+        this.#addTool(`✖ [${name} 调用失败: ${summary}]`)
       } else if (canonicalName === 'web_search') {
-        this.#addSystem(`[web-search 返回 ${summary}]`)
+        this.#addTool(`✔ [web-search 调用完成，返回 ${summary}]`)
+      } else if (canonicalName === 'web_fetch') {
+        this.#addTool('✔ [web-fetch 调用完成]')
       } else {
-        this.#addSystem(`${name} 返回: ${summary}`)
+        this.#addTool(`✔ [${name} 调用完成]`)
       }
       this.#emit()
       return {
@@ -434,7 +448,7 @@ export class TuiApp {
     } catch (error: unknown) {
       if (signal.aborted) throw error
       const message = `${name} failed: ${errorMessage(error)}`
-      this.#addSystem(message)
+      this.#addTool(`✖ [${name} 调用失败: ${errorMessage(error)}]`)
       this.#emit()
       return { content: JSON.stringify({ error: message }), isError: true }
     }
@@ -442,6 +456,10 @@ export class TuiApp {
 
   #addSystem(text: string): void {
     this.#entries.push({ role: 'system', text })
+  }
+
+  #addTool(text: string): void {
+    this.#entries.push({ role: 'tool', text })
   }
 
   #requestExit(): void {
@@ -548,18 +566,6 @@ function finalizeToolCalls(
   })
 }
 
-function describeArguments(input: unknown): string {
-  if (isRecord(input) && typeof input.query === 'string') {
-    return `"${truncate(input.query, 80)}"`
-  }
-
-  try {
-    return truncate(JSON.stringify(input) ?? String(input), 100)
-  } catch {
-    return String(input)
-  }
-}
-
 function summarizeToolResult(result: ToolExecutionResult): string {
   const content = typeof result.content === 'string' ? result.content : JSON.stringify(result.content)
   if (content.trim().length === 0) return 'empty result'
@@ -569,6 +575,10 @@ function summarizeToolResult(result: ToolExecutionResult): string {
     if (isRecord(parsed)) {
       if (typeof parsed.resultCount === 'number') {
         return `${parsed.resultCount} 条结果`
+      }
+      if (typeof parsed.status === 'number' && typeof parsed.textLength === 'number') {
+        const truncated = parsed.truncated === true ? '（已截断）' : ''
+        return `HTTP ${parsed.status} · ${parsed.textLength} 字符${truncated}`
       }
       if (typeof parsed.error === 'string') return truncate(parsed.error, 160)
       if (typeof parsed.message === 'string') return truncate(parsed.message, 160)

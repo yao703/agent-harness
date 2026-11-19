@@ -13,6 +13,11 @@ packages:
   # Deploy root of the single-exe build: a pure dependency manifest whose
   # closure is what the exe bundles and what the Python runtime distributes.
   - python/sdk-runtime
+  # Working copies of the core modules under src/, kept for trimming. They are
+  # published under the @lab scope so the @deepseek-ai/dsh-* names still resolve
+  # to packages/ — pnpm silently links a duplicated workspace name to the last
+  # matching project.
+  - src/core/*
 
 overrides:
   'extract-zip>yauzl': '3.4.0'

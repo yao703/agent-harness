@@ -13,7 +13,9 @@ import type { WebSearchOptions } from './search.ts'
 export const WEB_SEARCH_TOOL_NAME = 'web_search' as const
 
 export const WEB_SEARCH_TOOL_DESCRIPTION =
-  'Search the public web with DuckDuckGo and return the top 3 results. '
+  'Search the public web with Bing (DuckDuckGo fallback) and return the top 3 results. '
+  + 'Results contain titles, URLs, and short snippets only. '
+  + 'When the answer depends on details inside a page, call web_fetch with a result URL. '
   + 'Use this for current events, recent releases, prices, or facts that may have changed. '
   + 'Cite the returned URLs in your answer.'
 

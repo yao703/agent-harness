@@ -7,7 +7,7 @@
  */
 
 /** Roles that can appear in the transcript. */
-export type TranscriptRole = 'user' | 'assistant' | 'system' | 'error'
+export type TranscriptRole = 'user' | 'assistant' | 'system' | 'error' | 'tool'
 
 /** One conversation entry shown by the transcript. */
 export interface TranscriptEntry {
@@ -23,6 +23,7 @@ export type LineStyle =
   | 'assistant'
   | 'system'
   | 'error'
+  | 'tool'
   | 'composer'
   | 'status'
   | 'status-error'
@@ -229,7 +230,9 @@ function wrapEntry(entry: TranscriptEntry, width: number): StyledLine[] {
       ? 'dsh › '
       : entry.role === 'error'
         ? 'err › '
-        : '· '
+        : entry.role === 'tool'
+          ? ''
+          : '· '
   const indent = ' '.repeat(displayWidth(prefix))
   const style = entryStyle(entry.role)
   const paragraphs = entry.text.split('\n')
@@ -257,6 +260,7 @@ function entryStyle(role: TranscriptRole): LineStyle {
     case 'assistant': return 'assistant'
     case 'system': return 'system'
     case 'error': return 'error'
+    case 'tool': return 'tool'
   }
 }
 

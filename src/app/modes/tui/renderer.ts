@@ -82,6 +82,7 @@ function styleSequence(style: LineStyle): string {
     case 'assistant': return ''
     case 'system': return '\x1b[2m'
     case 'error': return '\x1b[31m'
+    case 'tool': return '\x1b[1;33m'
     case 'composer': return '\x1b[36m'
     case 'status': return '\x1b[2m'
     case 'status-error': return '\x1b[41;97m'

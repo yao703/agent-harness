@@ -207,11 +207,18 @@ async function executeToolCall(
     && typeof input.query === 'string'
     ? { ...input, query: normalizeSearchQuery(input.query) }
     : input
+  const toolUrl = canonicalName === 'web_fetch'
+    && isRecord(toolInput)
+    && typeof toolInput.url === 'string'
+    ? toolInput.url
+    : undefined
 
   if (canonicalName === 'web_search' && isRecord(toolInput) && typeof toolInput.query === 'string') {
-    stderr.write(`[调用 web-search: ${truncate(toolInput.query, 120)}]\n正在搜索...\n`)
+    stderr.write('▶ [正在执行 web-search 工具...]\n正在搜索...\n')
+  } else if (toolUrl !== undefined) {
+    stderr.write('▶ [正在抓取网页...]\n')
   } else {
-    stderr.write(`[调用 ${name}: ${describeArguments(toolInput)}]\n`)
+    stderr.write(`▶ [正在执行 ${name} 工具...]\n${describeArguments(toolInput)}\n`)
   }
 
   try {
@@ -221,12 +228,18 @@ async function executeToolCall(
       : JSON.stringify(result.content)
     const summary = summarizeToolResult(content)
 
-    if (result.isError === true) {
-      stderr.write(`${name} 调用失败: ${summary}\n`)
+    if (result.isError === true && canonicalName === 'web_search') {
+      stderr.write(`✖ [web-search 调用失败: ${summary}]\n`)
+    } else if (result.isError === true && canonicalName === 'web_fetch') {
+      stderr.write(`✖ [web-fetch 调用失败: ${summary}]\n`)
+    } else if (result.isError === true) {
+      stderr.write(`✖ [${name} 调用失败: ${summary}]\n`)
     } else if (canonicalName === 'web_search') {
-      stderr.write(`[web-search 返回 ${summary}]\n`)
+      stderr.write(`✔ [web-search 调用完成，返回 ${summary}]\n`)
+    } else if (canonicalName === 'web_fetch') {
+      stderr.write('✔ [web-fetch 调用完成]\n')
     } else {
-      stderr.write(`${name} 返回: ${summary}\n`)
+      stderr.write(`✔ [${name} 调用完成]\n`)
     }
 
     return {
@@ -235,7 +248,7 @@ async function executeToolCall(
     }
   } catch (error: unknown) {
     const message = `${name} failed: ${errorMessage(error)}`
-    stderr.write(`${name} 调用失败: ${errorMessage(error)}\n`)
+    stderr.write(`✖ [${name} 调用失败: ${errorMessage(error)}]\n`)
     return { content: JSON.stringify({ error: message }), isError: true }
   }
 }
@@ -264,6 +277,9 @@ function describeArguments(input: unknown): string {
   if (isRecord(input) && typeof input.query === 'string') {
     return `"${truncate(input.query, 80)}"`
   }
+  if (isRecord(input) && typeof input.url === 'string') {
+    return truncate(input.url, 120)
+  }
   try {
     return truncate(JSON.stringify(input) ?? String(input), 100)
   } catch {
@@ -278,6 +294,10 @@ function summarizeToolResult(content: string): string {
     if (isRecord(parsed)) {
       if (typeof parsed.resultCount === 'number') {
         return `${parsed.resultCount} 条结果`
+      }
+      if (typeof parsed.status === 'number' && typeof parsed.textLength === 'number') {
+        const truncated = parsed.truncated === true ? '（已截断）' : ''
+        return `HTTP ${parsed.status} · ${parsed.textLength} 字符${truncated}`
       }
       if (typeof parsed.error === 'string') return truncate(parsed.error, 160)
       if (typeof parsed.message === 'string') return truncate(parsed.message, 160)
