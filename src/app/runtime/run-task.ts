@@ -212,9 +212,16 @@ async function executeToolCall(
     && typeof toolInput.url === 'string'
     ? toolInput.url
     : undefined
+  const crawlUrl = canonicalName === 'web_crawl'
+    && isRecord(toolInput)
+    && typeof toolInput.url === 'string'
+    ? toolInput.url
+    : undefined
 
   if (canonicalName === 'web_search' && isRecord(toolInput) && typeof toolInput.query === 'string') {
     stderr.write('▶ [正在执行 web-search 工具...]\n正在搜索...\n')
+  } else if (crawlUrl !== undefined) {
+    stderr.write(`▶ [正在爬取网页...]\n${truncate(crawlUrl, 120)}\n`)
   } else if (toolUrl !== undefined) {
     stderr.write('▶ [正在抓取网页...]\n')
   } else {
@@ -232,12 +239,16 @@ async function executeToolCall(
       stderr.write(`✖ [web-search 调用失败: ${summary}]\n`)
     } else if (result.isError === true && canonicalName === 'web_fetch') {
       stderr.write(`✖ [web-fetch 调用失败: ${summary}]\n`)
+    } else if (result.isError === true && canonicalName === 'web_crawl') {
+      stderr.write(`✖ [web-crawl 调用失败: ${summary}]\n`)
     } else if (result.isError === true) {
       stderr.write(`✖ [${name} 调用失败: ${summary}]\n`)
     } else if (canonicalName === 'web_search') {
       stderr.write(`✔ [web-search 调用完成，返回 ${summary}]\n`)
     } else if (canonicalName === 'web_fetch') {
       stderr.write('✔ [web-fetch 调用完成]\n')
+    } else if (canonicalName === 'web_crawl') {
+      stderr.write(`✔ [web-crawl 调用完成，返回 ${summary}]\n`)
     } else {
       stderr.write(`✔ [${name} 调用完成]\n`)
     }
@@ -292,6 +303,12 @@ function summarizeToolResult(content: string): string {
   try {
     const parsed: unknown = JSON.parse(content)
     if (isRecord(parsed)) {
+      if (typeof parsed.pageCount === 'number') {
+        const failures = Array.isArray(parsed.failures) ? parsed.failures.length : 0
+        return failures > 0
+          ? `${parsed.pageCount} 个页面，${failures} 个失败`
+          : `${parsed.pageCount} 个页面`
+      }
       if (typeof parsed.resultCount === 'number') {
         return `${parsed.resultCount} 条结果`
       }

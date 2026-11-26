@@ -408,10 +408,18 @@ export class TuiApp {
       && typeof toolInput.url === 'string'
       ? toolInput.url
       : undefined
+    const crawlUrl = canonicalName === 'web_crawl'
+      && isRecord(toolInput)
+      && typeof toolInput.url === 'string'
+      ? toolInput.url
+      : undefined
 
     if (canonicalName === 'web_search' && isRecord(toolInput) && typeof toolInput.query === 'string') {
       this.#activity = '正在搜索...'
       this.#addTool('▶ [正在执行 web-search 工具...]')
+    } else if (crawlUrl !== undefined) {
+      this.#activity = '正在爬取网页...'
+      this.#addTool(`▶ [正在爬取网页...] ${truncate(crawlUrl, 120)}`)
     } else if (toolUrl !== undefined) {
       this.#activity = '正在抓取网页...'
       this.#addTool('▶ [正在抓取网页...]')
@@ -431,12 +439,16 @@ export class TuiApp {
         this.#addTool(`✖ [web-search 调用失败: ${summary}]`)
       } else if (result.isError === true && canonicalName === 'web_fetch') {
         this.#addTool(`✖ [web-fetch 调用失败: ${summary}]`)
+      } else if (result.isError === true && canonicalName === 'web_crawl') {
+        this.#addTool(`✖ [web-crawl 调用失败: ${summary}]`)
       } else if (result.isError === true) {
         this.#addTool(`✖ [${name} 调用失败: ${summary}]`)
       } else if (canonicalName === 'web_search') {
         this.#addTool(`✔ [web-search 调用完成，返回 ${summary}]`)
       } else if (canonicalName === 'web_fetch') {
         this.#addTool('✔ [web-fetch 调用完成]')
+      } else if (canonicalName === 'web_crawl') {
+        this.#addTool(`✔ [web-crawl 调用完成，返回 ${summary}]`)
       } else {
         this.#addTool(`✔ [${name} 调用完成]`)
       }
@@ -573,6 +585,12 @@ function summarizeToolResult(result: ToolExecutionResult): string {
   try {
     const parsed: unknown = JSON.parse(content)
     if (isRecord(parsed)) {
+      if (typeof parsed.pageCount === 'number') {
+        const failures = Array.isArray(parsed.failures) ? parsed.failures.length : 0
+        return failures > 0
+          ? `${parsed.pageCount} 个页面，${failures} 个失败`
+          : `${parsed.pageCount} 个页面`
+      }
       if (typeof parsed.resultCount === 'number') {
         return `${parsed.resultCount} 条结果`
       }

@@ -15,19 +15,45 @@ const EMPTY_PARAMETERS = {
   additionalProperties: false,
 } as const
 
+const WEEKDAYS = [
+  '星期日',
+  '星期一',
+  '星期二',
+  '星期三',
+  '星期四',
+  '星期五',
+  '星期六',
+] as const
+
+function currentTimeLine(now: Date = new Date()): string {
+  const weekday = WEEKDAYS[now.getDay()] ?? ''
+  return `当前时间是：${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日 ${weekday}。`
+}
+
 /**
  * System instruction used whenever tools are advertised.
  *
  * Explicit "search/look up" requests must reach the search backend instead of
- * being answered from model memory.
+ * being answered from model memory. The leading system-time line is generated
+ * from the current clock so relative dates such as "today" resolve correctly.
  */
 export const TOOL_USE_SYSTEM_PROMPT =
-  '当用户明确要求搜索、查询、联网或获取最新信息时，必须先调用 web_search，'
+  `${currentTimeLine()}\n\n`
+  + '当用户询问“今天”、“现在”等相对时间时，必须以你被注入的当前系统时间为准，'
+  + '忽略搜索结果中明显与该时间不符的日期标注。'
+  + '优先采信带有“今天”、“实时”等字样的结果，或者直接抓取权威官方网站（如中国天气网）的 web_fetch 内容。'
+  + '当用户明确要求搜索、查询、联网或获取最新信息时，必须先调用 web_search，'
   + '并使用简洁关键词作为 query，尽量保留用户原始关键词，不要随意增删空格。'
   + '如果搜索结果只有标题和摘要，而问题需要网页中的具体数据（例如天气、气温、价格、比分、公告正文等），'
   + '必须从结果中选择最相关且可信的 URL 调用 web_fetch，读取正文后再回答。'
   + '不要仅凭搜索结果标题或摘要猜测具体数值。'
+  + 'web_fetch 只用于单页、快速、不需要结构化字段的阅读；'
   + 'web_fetch 返回内容不足或失败时，可以换一个搜索结果 URL 再试。'
+  + '需要阅读多个页面，或需要按字段提取成 JSON 时，使用 web_crawl：'
+  + '传入起始 url，并在 extract 中写清楚要提取的字段或信息。'
+  + '默认只抓取起始页面；用户要求爬取多个页面或整个站点时，才显式传入 max_pages（如 5）。'
+  + 'web_crawl 返回的是已清洗的文本或 JSON，不会返回原始 HTML，直接使用结果，不要重复抓取同一 URL；'
+  + '页面不足时再增加 max_pages 或更换起始页。'
   + '不要声称无法访问网络，也不要仅凭记忆代替搜索。'
   + '需要时在最终回答中引用搜索或抓取返回的 URL。'
 

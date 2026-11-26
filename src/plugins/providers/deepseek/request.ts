@@ -64,6 +64,8 @@ export interface DeepSeekChatRequest {
   readonly frequencyPenalty?: number
   readonly presencePenalty?: number
   readonly thinking?: DeepSeekThinking
+  /** Ask the provider to emit one JSON object instead of prose. */
+  readonly responseFormat?: 'json'
   readonly tools?: readonly DeepSeekToolDefinition[]
 }
 
@@ -85,6 +87,7 @@ export interface DeepSeekChatRequestBody {
   readonly frequency_penalty: number | undefined
   readonly presence_penalty: number | undefined
   readonly thinking: DeepSeekThinking | undefined
+  readonly response_format: { readonly type: 'json_object' } | undefined
   readonly tools: readonly DeepSeekToolDefinition[] | undefined
 }
 
@@ -175,6 +178,7 @@ export function buildRequestBody(
     frequency_penalty: optionalNumber(request.frequencyPenalty, 'frequencyPenalty'),
     presence_penalty: optionalNumber(request.presencePenalty, 'presencePenalty'),
     thinking: validateThinking(request.thinking),
+    response_format: request.responseFormat === 'json' ? { type: 'json_object' } : undefined,
     tools: validateTools(request.tools),
   }
 }
