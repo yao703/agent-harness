@@ -1,7 +1,7 @@
 /**
  * Web search tool contracts.
  *
- * The tool exposes a deliberately small result shape: three ranked links are
+ * The tool exposes a deliberately small result shape: five ranked links are
  * enough for a model to answer most current-information questions without
  * flooding the context window with an entire search-results page.
  */
@@ -26,8 +26,36 @@ export interface WebSearchResult {
 export interface WebSearchOutput {
   /** Query after trimming and validation. */
   readonly query: string
-  /** Ranked results, at most three by default. */
+  /** Ranked results, at most five by default. */
   readonly results: readonly WebSearchResult[]
   /** Number of entries in {@link results}. */
   readonly resultCount: number
+}
+
+/** One entry in Bocha's `data.data.webPages.value` array. */
+export interface BochaWebPage {
+  /** Page title. */
+  readonly name?: string
+  /** Destination URL. */
+  readonly url?: string
+  /** Short extracted snippet. */
+  readonly snippet?: string
+  /** Longer generated summary, preferred over {@link snippet} when present. */
+  readonly summary?: string
+}
+
+/** Response envelope returned by the Bocha web-search endpoint. */
+export interface BochaWebSearchResponse {
+  /** Provider status code; 200 marks success. */
+  readonly code?: number
+  /** Provider failure message. */
+  readonly msg?: string | null
+  /** Search payload. */
+  readonly data?: {
+    /** Ranked pages. */
+    readonly webPages?: {
+      /** Result entries in rank order. */
+      readonly value?: readonly BochaWebPage[]
+    }
+  }
 }

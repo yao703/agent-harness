@@ -9,12 +9,14 @@
 
 import { searchWeb } from './search.ts'
 import type { WebSearchOptions } from './search.ts'
+import type { WebSearchOutput } from './types.ts'
 
 export const WEB_SEARCH_TOOL_NAME = 'web_search' as const
 
 export const WEB_SEARCH_TOOL_DESCRIPTION =
-  'Search the public web with Bing (DuckDuckGo fallback) and return the top 3 results. '
-  + 'Results contain titles, URLs, and short snippets only. '
+  'Search the public web with the Bocha API, limited to the most recent month, '
+  + 'and return the top 5 results. '
+  + 'Results contain titles, URLs, and short summaries only. '
   + 'When the answer depends on details inside a page, call web_fetch with a result URL. '
   + 'Use this for current events, recent releases, prices, or facts that may have changed. '
   + 'Cite the returned URLs in your answer.'
@@ -62,9 +64,19 @@ export function createWebSearchTool(options: WebSearchOptions = {}): WebSearchTo
         ...options,
         ...(context.signal === undefined ? {} : { signal: context.signal }),
       })
-      return { content: JSON.stringify(output, null, 2) }
+      return { content: formatSearchResults(output) }
     },
   }
+}
+
+function formatSearchResults(output: WebSearchOutput): string {
+  if (output.results.length === 0) {
+    return `未找到与“${output.query}”相关的搜索结果。`
+  }
+  return output.results
+    .map(result => `标题: ${result.title}\n链接: ${result.url}\n摘要: ${result.snippet}\n`)
+    .join('')
+    .trimEnd()
 }
 
 function readQuery(input: unknown): string {
@@ -79,12 +91,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export {
-  parseBingResults,
-  parseDuckDuckGoResults,
-  parseResults,
+  parseBochaResults,
   normalizeSearchQuery,
   searchWeb,
   WebSearchError,
 } from './search.ts'
 export type { WebSearchErrorCode, WebSearchOptions } from './search.ts'
-export type { WebSearchInput, WebSearchOutput, WebSearchResult } from './types.ts'
+export type {
+  BochaWebPage,
+  BochaWebSearchResponse,
+  WebSearchInput,
+  WebSearchOutput,
+  WebSearchResult,
+} from './types.ts'

@@ -1,23 +1,23 @@
 /**
- * Web search client with Bing as the primary engine and DuckDuckGo as a
- * fallback.
+ * Bocha web search client.
  *
- * Both providers expose server-rendered result pages. Parsing stays local and
- * dependency-free: only result blocks, title anchors, snippets, and redirect
- * links are extracted. A failed or empty primary attempt falls through to the
- * secondary engine without leaking provider internals to the model.
+ * One authenticated JSON POST per query. The provider returns a ranked
+ * `data.data.webPages.value` array; this module validates that envelope and
+ * maps each page to the tool's small result shape. A missing API key fails
+ * before any request is sent.
  */
 
-import type { WebSearchOutput, WebSearchResult } from './types.ts'
+import type { BochaWebSearchResponse, WebSearchOutput, WebSearchResult } from './types.ts'
 
 /** Stable categories for search failures. */
 export type WebSearchErrorCode =
   | 'INVALID_QUERY'
+  | 'MISSING_API_KEY'
   | 'ABORTED'
   | 'TIMEOUT'
   | 'TRANSPORT_ERROR'
   | 'HTTP_ERROR'
-  | 'BLOCKED'
+  | 'INVALID_RESPONSE'
 
 /** A user-safe web search failure. */
 export class WebSearchError extends Error {
@@ -34,31 +34,33 @@ export class WebSearchError extends Error {
 export interface WebSearchOptions {
   /** Fetch implementation; production uses the global fetch. */
   readonly fetch?: typeof fetch
-  /** Primary search endpoint; defaults to Bing. */
+  /** Search endpoint; defaults to the Bocha web-search API. */
   readonly endpoint?: string
-  /** Fallback search endpoint; defaults to DuckDuckGo HTML. */
-  readonly fallbackEndpoint?: string
-  /** Maximum number of results; defaults to 3. */
+  /** Bocha API key; defaults to `BOCHA_API_KEY` from the environment. */
+  readonly apiKey?: string
+  /** Maximum number of results, between 1 and 10; defaults to 5. */
   readonly maxResults?: number
-  /** Per-engine timeout in milliseconds; defaults to 12 seconds. */
+  /** Request timeout in milliseconds; defaults to 12 seconds. */
   readonly timeoutMs?: number
   /** Cancellation from the active Agent task. */
   readonly signal?: AbortSignal
 }
 
-interface SearchAttempt {
-  readonly engine: string
-  readonly endpoint: string
-}
-
-const BING_ENDPOINT = 'https://www.bing.com/search'
-const DUCKDUCKGO_ENDPOINT = 'https://html.duckduckgo.com/html/'
-const DEFAULT_MAX_RESULTS = 3
+const BOCHA_ENDPOINT = 'https://api.bochaai.com/v1/web-search'
+const DEFAULT_MAX_RESULTS = 5
 const DEFAULT_TIMEOUT_MS = 12_000
 const MAX_QUERY_LENGTH = 400
-const USER_AGENT =
-  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
-  + '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+const FRESHNESS = 'oneMonth'
+
+interface SearchRequest {
+  readonly endpoint: string
+  readonly query: string
+  readonly maxResults: number
+  readonly apiKey: string
+  readonly fetchImpl: typeof fetch
+  readonly timeoutMs: number
+  readonly signal: AbortSignal | undefined
+}
 
 /** Search the public web and return the top ranked results. */
 export async function searchWeb(
@@ -69,203 +71,121 @@ export async function searchWeb(
   const maxResults = resolveMaxResults(options.maxResults)
   const timeoutMs = resolveTimeout(options.timeoutMs)
   const fetchImpl = resolveFetch(options.fetch)
-  const attempts = buildAttempts(options)
-  const failures: string[] = []
-  let lastCode: WebSearchErrorCode = 'TRANSPORT_ERROR'
+  const endpoint = resolveEndpoint(options.endpoint ?? BOCHA_ENDPOINT)
+  const apiKey = resolveApiKey(options.apiKey)
 
-  for (let index = 0; index < attempts.length; index += 1) {
-    const attempt = attempts[index]
-    if (attempt === undefined) continue
-    if (options.signal?.aborted === true) {
-      throw new WebSearchError('ABORTED', 'Web search was cancelled.')
-    }
-
-    try {
-      const html = await fetchSearchPage(
-        attempt.endpoint,
-        normalizedQuery,
-        fetchImpl,
-        timeoutMs,
-        options.signal,
-      )
-      if (isChallengePage(html)) {
-        throw new WebSearchError(
-          'BLOCKED',
-          `${attempt.engine} rejected the search request with a challenge page.`,
-        )
-      }
-
-      const results = parseProviderResults(html, maxResults)
-      const lastAttempt = index === attempts.length - 1
-      if (results.length > 0 || lastAttempt) {
-        return {
-          query: normalizedQuery,
-          results,
-          resultCount: results.length,
-        }
-      }
-    } catch (error: unknown) {
-      if (error instanceof WebSearchError && error.code === 'ABORTED') throw error
-      lastCode = error instanceof WebSearchError ? error.code : 'TRANSPORT_ERROR'
-      failures.push(`${attempt.engine}: ${errorMessage(error)}`)
-    }
+  if (options.signal?.aborted === true) {
+    throw new WebSearchError('ABORTED', 'Web search was cancelled.')
   }
 
-  throw new WebSearchError(
-    lastCode,
-    `All search engines failed (${failures.join('; ')}).`,
-  )
+  const payload = await requestSearch({
+    endpoint,
+    query: normalizedQuery,
+    maxResults,
+    apiKey,
+    fetchImpl,
+    timeoutMs,
+    signal: options.signal,
+  })
+  const results = parseBochaResults(payload, maxResults)
+
+  return {
+    query: normalizedQuery,
+    results,
+    resultCount: results.length,
+  }
 }
 
 /**
- * Parse Bing result blocks (`li.b_algo`).
+ * Extract ranked pages from one Bocha response envelope.
  *
- * Exported for tests; accepts any compatible HTML fragment.
+ * Exported for tests; accepts the provider's decoded JSON body.
  */
-export function parseBingResults(html: string, maximum = DEFAULT_MAX_RESULTS): WebSearchResult[] {
-  const results: WebSearchResult[] = []
-  const seen = new Set<string>()
-
-  for (const match of html.matchAll(BING_BLOCK_PATTERN)) {
-    if (results.length >= maximum) break
-    const block = match[1] ?? ''
-    const titleMatch = BING_TITLE_PATTERN.exec(block)
-    if (titleMatch === null) continue
-
-    const title = cleanText(titleMatch[2] ?? '')
-    const href = readAttribute(titleMatch[1] ?? '', 'href')
-    const url = href === undefined ? undefined : resolveBingUrl(href)
-    if (title.length === 0 || url === undefined || seen.has(url)) continue
-
-    const snippetMatch = BING_SNIPPET_PATTERN.exec(block)
-    seen.add(url)
-    results.push({
-      title,
-      url,
-      snippet: cleanText(snippetMatch?.[1] ?? ''),
-    })
-  }
-
-  return results
-}
-
-/**
- * Parse DuckDuckGo result anchors and their nearby snippets.
- *
- * Exported for tests; accepts any compatible HTML fragment.
- */
-export function parseDuckDuckGoResults(
-  html: string,
+export function parseBochaResults(
+  payload: BochaWebSearchResponse,
   maximum = DEFAULT_MAX_RESULTS,
 ): WebSearchResult[] {
-  const anchors = [...html.matchAll(ANCHOR_PATTERN)]
-  const resultAnchors = anchors
-    .filter(match => hasClass(match[1] ?? '', 'result__a'))
+  const webPages = payload.data?.webPages
+  if (webPages === undefined) {
+    throw new WebSearchError(
+      'INVALID_RESPONSE',
+      'Bocha search response did not contain data.webPages.',
+    )
+  }
+
+  const pages = webPages.value
+  if (pages !== undefined && !Array.isArray(pages)) {
+    throw new WebSearchError(
+      'INVALID_RESPONSE',
+      'Bocha search response contained a non-array data.webPages.value.',
+    )
+  }
 
   const results: WebSearchResult[] = []
   const seen = new Set<string>()
 
-  for (let position = 0; position < resultAnchors.length && results.length < maximum; position += 1) {
-    const current = resultAnchors[position]
-    if (current === undefined) continue
-    const next = resultAnchors[position + 1]
-    const start = current.index ?? 0
-    const end = next?.index ?? html.length
-    const block = html.slice(start, end)
-    const attributes = current[1] ?? ''
-    const title = cleanText(current[2] ?? '')
-    const href = readAttribute(attributes, 'href')
-    const url = href === undefined ? undefined : resolveDuckDuckGoUrl(href)
-
+  for (const page of pages ?? []) {
+    if (results.length >= maximum) break
+    if (page === null || typeof page !== 'object') continue
+    const title = typeof page.name === 'string' ? cleanText(page.name) : ''
+    const url = typeof page.url === 'string' ? normalizeHttpUrl(page.url) : undefined
     if (title.length === 0 || url === undefined || seen.has(url)) continue
-    seen.add(url)
 
+    const summary = typeof page.summary === 'string' && page.summary.trim().length > 0
+      ? page.summary
+      : page.snippet
+    seen.add(url)
     results.push({
       title,
       url,
-      snippet: readDuckDuckGoSnippet(block),
+      snippet: typeof summary === 'string' ? cleanText(summary) : '',
     })
   }
 
   return results
 }
 
-/** Backward-compatible DuckDuckGo parser name. */
-export function parseResults(html: string, maximum = DEFAULT_MAX_RESULTS): WebSearchResult[] {
-  return parseDuckDuckGoResults(html, maximum)
-}
-
-const BING_BLOCK_PATTERN =
-  /<li\b[^>]*class="[^"]*\bb_algo\b[^"]*"[^>]*>([\s\S]*?)(?=<li\b[^>]*class="[^"]*\bb_algo\b|<li\b[^>]*class="[^"]*\bb_pag\b|<\/ol>|$)/gi
-const BING_TITLE_PATTERN = /<h2\b[^>]*>[\s\S]*?<a\b([^>]*)>([\s\S]*?)<\/a>/i
-const BING_SNIPPET_PATTERN =
-  /<div\b[^>]*class="[^"]*\bb_caption\b[^"]*"[^>]*>[\s\S]*?<p\b[^>]*>([\s\S]*?)<\/p>/i
-const ANCHOR_PATTERN = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi
-const SNIPPET_PATTERN =
-  /<(a|div|span)\b([^>]*\bclass\s*=\s*["'][^"']*\bresult__snippet\b[^"']*["'][^>]*)>([\s\S]*?)<\/\1>/i
-const CHALLENGE_PATTERN =
-  /anomaly-modal|challenge-form|Unfortunately,\s+bots\s+use\s+DuckDuckGo|detected\s+unusual\s+traffic|verify\s+you\s+are\s+human|captcha/i
-
-function buildAttempts(options: WebSearchOptions): SearchAttempt[] {
-  const primary = resolveEndpoint(options.endpoint ?? BING_ENDPOINT, 'primary')
-  const fallback = resolveEndpoint(options.fallbackEndpoint ?? DUCKDUCKGO_ENDPOINT, 'fallback')
-  const attempts: SearchAttempt[] = [{
-    engine: engineLabel(primary),
-    endpoint: primary,
-  }]
-  if (fallback !== primary) {
-    attempts.push({ engine: engineLabel(fallback), endpoint: fallback })
-  }
-  return attempts
-}
-
-async function fetchSearchPage(
-  endpoint: string,
-  query: string,
-  fetchImpl: typeof fetch,
-  timeoutMs: number,
-  parentSignal: AbortSignal | undefined,
-): Promise<string> {
-  const url = new URL(endpoint)
-  url.searchParams.set('q', query)
-  if (isBingHost(url.hostname)) {
-    url.searchParams.set('mkt', 'zh-CN')
-    url.searchParams.set('setlang', 'zh-Hans')
-  }
+async function requestSearch(request: SearchRequest): Promise<BochaWebSearchResponse> {
   const controller = new AbortController()
   let timedOut = false
   const timer = setTimeout(() => {
     timedOut = true
     controller.abort()
-  }, timeoutMs)
+  }, request.timeoutMs)
   const forwardAbort = (): void => controller.abort()
-  if (parentSignal?.aborted === true) {
+  if (request.signal?.aborted === true) {
     controller.abort()
   } else {
-    parentSignal?.addEventListener('abort', forwardAbort, { once: true })
+    request.signal?.addEventListener('abort', forwardAbort, { once: true })
   }
 
   try {
     let response: Response
     try {
-      response = await fetchImpl(url, {
-        method: 'GET',
+      response = await request.fetchImpl(request.endpoint, {
+        method: 'POST',
         redirect: 'follow',
         signal: controller.signal,
         headers: {
-          Accept: 'text/html,application/xhtml+xml',
-          'Accept-Language': 'zh-CN,zh;q=0.9,en-US;q=0.7,en;q=0.6',
-          'User-Agent': USER_AGENT,
+          Authorization: `Bearer ${request.apiKey}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
         },
+        body: JSON.stringify({
+          query: request.query,
+          count: request.maxResults,
+          summary: true,
+          freshness: FRESHNESS,
+        }),
       })
     } catch (error: unknown) {
-      if (parentSignal?.aborted === true) {
+      if (request.signal?.aborted === true) {
         throw new WebSearchError('ABORTED', 'Web search was cancelled.', { cause: error })
       }
       if (timedOut) {
         throw new WebSearchError(
           'TIMEOUT',
-          `Search request timed out after ${timeoutMs}ms.`,
+          `Search request timed out after ${request.timeoutMs}ms.`,
           { cause: error },
         )
       }
@@ -276,205 +196,90 @@ async function fetchSearchPage(
       )
     }
 
+    const text = await response.text()
     if (!response.ok) {
+      throw new WebSearchError('HTTP_ERROR', httpFailureMessage(response.status, text))
+    }
+
+    const payload = parsePayload(text)
+    if (payload.code !== undefined && payload.code !== 200) {
+      const detail = typeof payload.msg === 'string' && payload.msg.trim().length > 0
+        ? `: ${payload.msg.trim()}`
+        : ''
       throw new WebSearchError(
         'HTTP_ERROR',
-        `Search request failed with HTTP ${response.status}.`,
-        { cause: response },
+        `Bocha search failed with code ${payload.code}${detail}.`,
       )
     }
-    return await response.text()
+    return payload
   } finally {
     clearTimeout(timer)
-    parentSignal?.removeEventListener('abort', forwardAbort)
+    request.signal?.removeEventListener('abort', forwardAbort)
   }
 }
 
-function parseProviderResults(html: string, maximum: number): WebSearchResult[] {
-  const bing = parseBingResults(html, maximum)
-  if (bing.length > 0) return bing
-  return parseDuckDuckGoResults(html, maximum)
-}
-
-function readDuckDuckGoSnippet(block: string): string {
-  const match = SNIPPET_PATTERN.exec(block)
-  if (match === null) return ''
-  return cleanText(match[3] ?? '')
-}
-
-function resolveBingUrl(href: string): string | undefined {
-  const decoded = decodeHtmlEntities(href).trim()
-  if (decoded.length === 0) return undefined
-
-  let absolute: URL
+function parsePayload(text: string): BochaWebSearchResponse {
+  let parsed: unknown
   try {
-    absolute = new URL(decoded.startsWith('//') ? `https:${decoded}` : decoded, BING_ENDPOINT)
-  } catch {
-    return undefined
+    parsed = JSON.parse(text)
+  } catch (error: unknown) {
+    throw new WebSearchError(
+      'INVALID_RESPONSE',
+      'Bocha search returned a non-JSON response.',
+      { cause: error },
+    )
   }
-
-  if (isBingHost(absolute.hostname) && absolute.pathname.startsWith('/ck/a')) {
-    const target = absolute.searchParams.get('u')
-    if (target !== null) {
-      const unwrapped = decodeBingTarget(target)
-      if (unwrapped !== undefined) return unwrapped
-    }
+  if (!isRecord(parsed)) {
+    throw new WebSearchError('INVALID_RESPONSE', 'Bocha search returned an unexpected JSON payload.')
   }
-
-  return normalizeHttpUrl(absolute)
+  return parsed as BochaWebSearchResponse
 }
 
-function resolveDuckDuckGoUrl(href: string): string | undefined {
-  const decoded = decodeHtmlEntities(href).trim()
-  if (decoded.length === 0) return undefined
+function httpFailureMessage(status: number, body: string): string {
+  const detail = providerMessage(body)
+  const suffix = detail === undefined ? '' : `: ${detail}`
+  const hint = status === 401 || status === 403 ? ' Check BOCHA_API_KEY.' : ''
+  return `Bocha search failed with HTTP ${status}${suffix}.${hint}`
+}
 
-  let absolute: URL
+function providerMessage(body: string): string | undefined {
   try {
-    absolute = new URL(decoded.startsWith('//') ? `https:${decoded}` : decoded, DUCKDUCKGO_ENDPOINT)
-  } catch {
-    return undefined
-  }
-
-  if (isDuckDuckGoHost(absolute.hostname)) {
-    const target = absolute.searchParams.get('uddg')
-      ?? absolute.searchParams.get('u')
-      ?? absolute.searchParams.get('url')
-    if (target !== null) {
-      try {
-        return normalizeHttpUrl(new URL(target))
-      } catch {
-        return undefined
+    const parsed: unknown = JSON.parse(body)
+    if (isRecord(parsed)) {
+      const message = parsed.msg ?? parsed.message
+      if (typeof message === 'string' && message.trim().length > 0) {
+        return truncate(message.trim(), 200)
       }
     }
+  } catch {
+    // The body was not JSON; fall back to truncated raw text.
   }
-
-  return normalizeHttpUrl(absolute)
+  const raw = body.replace(/\s+/g, ' ').trim()
+  return raw.length === 0 ? undefined : truncate(raw, 200)
 }
 
-function decodeBingTarget(value: string): string | undefined {
-  const candidates = value.startsWith('a1') ? [value.slice(2), value] : [value]
-  for (const candidate of candidates) {
-    const url = decodeBingTargetValue(candidate)
-    if (url !== undefined) return url
-  }
-  return undefined
-}
-
-function decodeBingTargetValue(value: string): string | undefined {
-  const decoded = tryDecodeURIComponent(value)
-  if (decoded !== undefined) return normalizeHttpUrl(new URL(decoded))
-
+function normalizeHttpUrl(value: string): string | undefined {
+  let url: URL
   try {
-    const normalized = value.replace(/-/g, '+').replace(/_/g, '/')
-    const padding = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4))
-    const text = Buffer.from(normalized + padding, 'base64').toString('utf8')
-    return normalizeHttpUrl(new URL(text))
+    url = new URL(value.trim())
   } catch {
     return undefined
   }
-}
-
-function tryDecodeURIComponent(value: string): string | undefined {
-  if (!value.includes('%')) return undefined
-  try {
-    return decodeURIComponent(value)
-  } catch {
-    return undefined
-  }
-}
-
-function normalizeHttpUrl(url: URL): string | undefined {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
   url.hash = ''
   return url.toString()
 }
 
-function isBingHost(hostname: string): boolean {
-  const host = hostname.toLowerCase()
-  return host === 'bing.com' || host.endsWith('.bing.com')
+function cleanText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim()
 }
 
-function isDuckDuckGoHost(hostname: string): boolean {
-  const host = hostname.toLowerCase()
-  return host === 'duckduckgo.com' || host.endsWith('.duckduckgo.com')
+function truncate(text: string, maximum: number): string {
+  return text.length <= maximum ? text : `${text.slice(0, Math.max(0, maximum - 1))}…`
 }
 
-function engineLabel(endpoint: string): string {
-  const host = new URL(endpoint).hostname.toLowerCase()
-  if (isBingHost(host)) return 'Bing'
-  if (isDuckDuckGoHost(host)) return 'DuckDuckGo'
-  return host
-}
-
-function isChallengePage(html: string): boolean {
-  return CHALLENGE_PATTERN.test(html)
-}
-
-function hasClass(attributes: string, className: string): boolean {
-  const value = readAttribute(attributes, 'class')
-  if (value === undefined) return false
-  return value.split(/\s+/).includes(className)
-}
-
-function readAttribute(attributes: string, name: string): string | undefined {
-  const pattern = new RegExp(
-    `\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`,
-    'i',
-  )
-  const match = pattern.exec(attributes)
-  if (match === null) return undefined
-  return match[1] ?? match[2] ?? match[3]
-}
-
-function cleanText(html: string): string {
-  const withoutBlocks = html
-    .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
-  return decodeHtmlEntities(withoutBlocks.replace(/<[^>]*>/g, ' '))
-    .replace(/\s+/g, ' ')
-    .trim()
-}
-
-function decodeHtmlEntities(text: string): string {
-  return text.replace(
-    /&(?:#x([0-9a-f]+)|#([0-9]+)|([a-z][a-z0-9]+));/gi,
-    (match, hex: string | undefined, decimal: string | undefined, named: string | undefined) => {
-      if (hex !== undefined) return codePoint(Number.parseInt(hex, 16))
-      if (decimal !== undefined) return codePoint(Number.parseInt(decimal, 10))
-      if (named === undefined) return match
-      return NAMED_ENTITIES[named.toLowerCase()] ?? match
-    },
-  )
-}
-
-function codePoint(value: number): string {
-  if (!Number.isInteger(value) || value < 0 || value > 0x10ffff) return '\uFFFD'
-  try {
-    return String.fromCodePoint(value)
-  } catch {
-    return '\uFFFD'
-  }
-}
-
-const NAMED_ENTITIES: Readonly<Record<string, string>> = {
-  amp: '&',
-  apos: "'",
-  copy: '©',
-  emsp: ' ',
-  ensp: ' ',
-  gt: '>',
-  hellip: '…',
-  ldquo: '“',
-  lt: '<',
-  mdash: '—',
-  middot: '·',
-  ndash: '–',
-  nbsp: ' ',
-  quot: '"',
-  rdquo: '”',
-  reg: '®',
-  thinsp: ' ',
-  trade: '™',
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function normalizeQuery(query: string): string {
@@ -499,24 +304,32 @@ export function normalizeSearchQuery(query: string): string {
     .replace(/(?<=[\u3400-\u9fff\uf900-\ufaff])\s+(?=[\u3400-\u9fff\uf900-\ufaff])/g, '')
 }
 
-function resolveEndpoint(endpoint: string, label: string): string {
+function resolveEndpoint(endpoint: string): string {
   let parsed: URL
   try {
     parsed = new URL(endpoint)
   } catch (error: unknown) {
     throw new WebSearchError(
       'INVALID_QUERY',
-      `Web search ${label} endpoint is not a valid URL.`,
+      'Web search endpoint is not a valid URL.',
       { cause: error },
     )
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new WebSearchError(
-      'INVALID_QUERY',
-      `Web search ${label} endpoint must use http or https.`,
-    )
+    throw new WebSearchError('INVALID_QUERY', 'Web search endpoint must use http or https.')
   }
   return parsed.toString()
+}
+
+function resolveApiKey(value: string | undefined): string {
+  const apiKey = (value ?? process.env.BOCHA_API_KEY ?? '').trim()
+  if (apiKey.length === 0) {
+    throw new WebSearchError(
+      'MISSING_API_KEY',
+      'Web search requires the BOCHA_API_KEY environment variable.',
+    )
+  }
+  return apiKey
 }
 
 function resolveMaxResults(value: number | undefined): number {
