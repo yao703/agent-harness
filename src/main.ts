@@ -1,3 +1,4 @@
+/// <reference types="node" />
 import { runCli } from './app/cli/run.ts'
 import type { Dispatcher } from './app/cli/run.ts'
 import { runPrompt } from './app/modes/prompt/run.ts'
