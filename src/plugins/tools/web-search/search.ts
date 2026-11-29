@@ -1,13 +1,20 @@
 /**
- * Bocha web search client.
+ * Multi-provider web search client.
  *
- * One authenticated JSON POST per query. The provider returns a ranked
- * `data.data.webPages.value` array; this module validates that envelope and
- * maps each page to the tool's small result shape. A missing API key fails
- * before any request is sent.
+ * Bocha is the primary provider. When a request fails (for example on 403
+ * quota, 429 rate limiting, or a network timeout) the client logs a warning
+ * and falls back to the next provider. Every provider maps its own response
+ * onto the same {@link WebSearchOutput} shape. Missing API keys are treated as
+ * provider failures so failover still runs.
  */
 
-import type { BochaWebSearchResponse, WebSearchOutput, WebSearchResult } from './types.ts'
+import { load } from 'cheerio'
+import type {
+  AnySearchResponse,
+  BochaWebSearchResponse,
+  WebSearchOutput,
+  WebSearchResult,
+} from './types.ts'
 
 /** Stable categories for search failures. */
 export type WebSearchErrorCode =
@@ -18,6 +25,7 @@ export type WebSearchErrorCode =
   | 'TRANSPORT_ERROR'
   | 'HTTP_ERROR'
   | 'INVALID_RESPONSE'
+  | 'ALL_PROVIDERS_FAILED'
 
 /** A user-safe web search failure. */
 export class WebSearchError extends Error {
@@ -34,32 +42,58 @@ export class WebSearchError extends Error {
 export interface WebSearchOptions {
   /** Fetch implementation; production uses the global fetch. */
   readonly fetch?: typeof fetch
-  /** Search endpoint; defaults to the Bocha web-search API. */
+  /** Bocha endpoint; defaults to the Bocha web-search API. */
   readonly endpoint?: string
   /** Bocha API key; defaults to `BOCHA_API_KEY` from the environment. */
   readonly apiKey?: string
+  /** AnySearch endpoint; defaults to the anonymous AnySearch API. */
+  readonly anySearchEndpoint?: string
+  /** DuckDuckGo Lite endpoint; defaults to the Lite HTML search page. */
+  readonly duckDuckGoEndpoint?: string
   /** Maximum number of results, between 1 and 10; defaults to 5. */
   readonly maxResults?: number
-  /** Request timeout in milliseconds; defaults to 12 seconds. */
+  /** Per-provider request timeout in milliseconds; defaults to 12 seconds. */
   readonly timeoutMs?: number
   /** Cancellation from the active Agent task. */
   readonly signal?: AbortSignal
 }
 
 const BOCHA_ENDPOINT = 'https://api.bochaai.com/v1/web-search'
+const ANYSEARCH_ENDPOINT = 'https://api.anysearch.com/v1/search'
+const DUCKDUCKGO_LITE_ENDPOINT = 'https://lite.duckduckgo.com/lite/'
 const DEFAULT_MAX_RESULTS = 5
 const DEFAULT_TIMEOUT_MS = 12_000
 const MAX_QUERY_LENGTH = 400
 const FRESHNESS = 'oneMonth'
+const USER_AGENT =
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
+  + '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
 
-interface SearchRequest {
-  readonly endpoint: string
-  readonly query: string
+/** Resolved values shared by every provider in one search call. */
+interface ProviderContext {
   readonly maxResults: number
-  readonly apiKey: string
   readonly fetchImpl: typeof fetch
   readonly timeoutMs: number
   readonly signal: AbortSignal | undefined
+  readonly options: WebSearchOptions
+}
+
+/** One HTTP request issued by a provider through the shared transport helper. */
+interface HttpRequest {
+  readonly provider: string
+  readonly endpoint: string
+  readonly method: 'GET' | 'POST'
+  readonly apiKeyHint: string | undefined
+  readonly headers: Readonly<Record<string, string>>
+  readonly body: string | undefined
+  readonly fetchImpl: typeof fetch
+  readonly timeoutMs: number
+  readonly signal: AbortSignal | undefined
+}
+
+interface Provider {
+  readonly name: string
+  readonly search: () => Promise<WebSearchResult[]>
 }
 
 /** Search the public web and return the top ranked results. */
@@ -71,29 +105,152 @@ export async function searchWeb(
   const maxResults = resolveMaxResults(options.maxResults)
   const timeoutMs = resolveTimeout(options.timeoutMs)
   const fetchImpl = resolveFetch(options.fetch)
-  const endpoint = resolveEndpoint(options.endpoint ?? BOCHA_ENDPOINT)
-  const apiKey = resolveApiKey(options.apiKey)
 
-  if (options.signal?.aborted === true) {
+  if (isAborted(options.signal)) {
     throw new WebSearchError('ABORTED', 'Web search was cancelled.')
   }
 
-  const payload = await requestSearch({
-    endpoint,
-    query: normalizedQuery,
+  const context: ProviderContext = {
     maxResults,
-    apiKey,
     fetchImpl,
     timeoutMs,
     signal: options.signal,
-  })
-  const results = parseBochaResults(payload, maxResults)
-
-  return {
-    query: normalizedQuery,
-    results,
-    resultCount: results.length,
+    options,
   }
+  const providers: readonly Provider[] = [
+    { name: 'Bocha', search: () => searchBocha(normalizedQuery, context) },
+    { name: 'AnySearch', search: () => searchAnySearch(normalizedQuery, context) },
+    { name: 'DuckDuckGo Lite', search: () => searchDuckDuckGoLite(normalizedQuery, context) },
+  ]
+
+  const failures: string[] = []
+  for (const [index, provider] of providers.entries()) {
+    try {
+      const results = await provider.search()
+      return { query: normalizedQuery, results, resultCount: results.length }
+    } catch (error: unknown) {
+      if (error instanceof WebSearchError && error.code === 'ABORTED') throw error
+      if (isAborted(options.signal)) {
+        throw new WebSearchError('ABORTED', 'Web search was cancelled.', { cause: error })
+      }
+
+      const message = errorMessage(error)
+      failures.push(`${provider.name}: ${message}`)
+      const next = providers[index + 1]
+      if (next !== undefined) {
+        console.warn(
+          `[web_search] ${provider.name} 搜索失败：${message}；自动降级到 ${next.name}。`,
+        )
+      }
+    }
+  }
+
+  throw new WebSearchError(
+    'ALL_PROVIDERS_FAILED',
+    `All web search providers failed. ${failures.join(' | ')}`,
+  )
+}
+
+/** Primary provider: one authenticated Bocha JSON POST per query. */
+async function searchBocha(
+  query: string,
+  context: ProviderContext,
+): Promise<WebSearchResult[]> {
+  const endpoint = resolveEndpoint(context.options.endpoint ?? BOCHA_ENDPOINT)
+  const apiKey = resolveApiKey(context.options.apiKey, 'BOCHA_API_KEY', 'Bocha')
+  const payload = await postJson({
+    provider: 'Bocha',
+    endpoint,
+    method: 'POST',
+    apiKeyHint: 'BOCHA_API_KEY',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      query,
+      count: context.maxResults,
+      summary: true,
+      freshness: FRESHNESS,
+    }),
+    fetchImpl: context.fetchImpl,
+    timeoutMs: context.timeoutMs,
+    signal: context.signal,
+  })
+
+  const code = payload.code
+  if (code !== undefined && code !== 200) {
+    const detail = typeof payload.msg === 'string' && payload.msg.trim().length > 0
+      ? `: ${payload.msg.trim()}`
+      : ''
+    throw new WebSearchError(
+      'HTTP_ERROR',
+      `Bocha search failed with code ${String(code)}${detail}.`,
+    )
+  }
+  return parseBochaResults(payload as BochaWebSearchResponse, context.maxResults)
+}
+
+/** Fallback provider: anonymous AnySearch JSON API. */
+async function searchAnySearch(
+  query: string,
+  context: ProviderContext,
+): Promise<WebSearchResult[]> {
+  const endpoint = resolveEndpoint(context.options.anySearchEndpoint ?? ANYSEARCH_ENDPOINT)
+  const payload = await postJson({
+    provider: 'AnySearch',
+    endpoint,
+    method: 'POST',
+    apiKeyHint: undefined,
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({ query, max_results: context.maxResults }),
+    fetchImpl: context.fetchImpl,
+    timeoutMs: context.timeoutMs,
+    signal: context.signal,
+  })
+
+  if (payload.code !== 0) {
+    const message = payload.message ?? payload.msg
+    const detail = typeof message === 'string' && message.trim().length > 0
+      ? `: ${message.trim()}`
+      : ''
+    throw new WebSearchError(
+      'HTTP_ERROR',
+      `AnySearch search failed with code ${String(payload.code)}${detail}.`,
+    )
+  }
+  return parseAnySearchResults(payload as AnySearchResponse, context.maxResults)
+}
+
+/** Fallback provider: DuckDuckGo Lite HTML results. */
+async function searchDuckDuckGoLite(
+  query: string,
+  context: ProviderContext,
+): Promise<WebSearchResult[]> {
+  const endpoint = new URL(
+    resolveEndpoint(context.options.duckDuckGoEndpoint ?? DUCKDUCKGO_LITE_ENDPOINT),
+  )
+  endpoint.searchParams.set('q', query)
+  const html = await fetchText({
+    provider: 'DuckDuckGo Lite',
+    endpoint: endpoint.toString(),
+    method: 'GET',
+    apiKeyHint: undefined,
+    headers: {
+      'User-Agent': USER_AGENT,
+      Accept: 'text/html,application/xhtml+xml',
+      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    },
+    body: undefined,
+    fetchImpl: context.fetchImpl,
+    timeoutMs: context.timeoutMs,
+    signal: context.signal,
+  })
+  return parseDuckDuckGoLite(html, context.maxResults)
 }
 
 /**
@@ -145,7 +302,123 @@ export function parseBochaResults(
   return results
 }
 
-async function requestSearch(request: SearchRequest): Promise<BochaWebSearchResponse> {
+/**
+ * Extract ranked pages from one AnySearch response envelope.
+ *
+ * Exported for tests; accepts the provider's decoded JSON body.
+ */
+export function parseAnySearchResults(
+  payload: AnySearchResponse,
+  maximum = DEFAULT_MAX_RESULTS,
+): WebSearchResult[] {
+  const items = payload.data
+  if (items === undefined) {
+    throw new WebSearchError(
+      'INVALID_RESPONSE',
+      'AnySearch search response did not contain a data array.',
+    )
+  }
+  if (!Array.isArray(items)) {
+    throw new WebSearchError(
+      'INVALID_RESPONSE',
+      'AnySearch search response contained a non-array data field.',
+    )
+  }
+
+  const results: WebSearchResult[] = []
+  const seen = new Set<string>()
+
+  for (const item of items) {
+    if (results.length >= maximum) break
+    if (item === null || typeof item !== 'object') continue
+    const title = typeof item.title === 'string' ? cleanText(item.title) : ''
+    const url = typeof item.url === 'string' ? normalizeHttpUrl(item.url) : undefined
+    if (title.length === 0 || url === undefined || seen.has(url)) continue
+
+    seen.add(url)
+    results.push({
+      title,
+      url,
+      snippet: typeof item.snippet === 'string' ? cleanText(item.snippet) : '',
+    })
+  }
+
+  return results
+}
+
+/**
+ * Extract ranked pages from one DuckDuckGo Lite HTML page.
+ *
+ * Exported for tests; accepts the provider's decoded HTML body.
+ */
+export function parseDuckDuckGoLite(
+  html: string,
+  maximum = DEFAULT_MAX_RESULTS,
+): WebSearchResult[] {
+  const $ = load(html)
+  const results: WebSearchResult[] = []
+  const seen = new Set<string>()
+
+  for (const element of $('a.result-link').toArray()) {
+    if (results.length >= maximum) break
+    const link = $(element)
+    const title = cleanText(link.text())
+    const url = resolveDuckDuckGoUrl(link.attr('href'))
+    if (title.length === 0 || url === undefined || seen.has(url)) continue
+
+    const row = link.closest('tr')
+    const snippet = cleanText(row.nextAll('tr').find('.result-snippet').first().text())
+    seen.add(url)
+    results.push({ title, url, snippet })
+  }
+
+  return results
+}
+
+/** Resolve a Lite result link, unwrapping DuckDuckGo redirect URLs. */
+function resolveDuckDuckGoUrl(href: string | undefined): string | undefined {
+  if (href === undefined || href.trim().length === 0) return undefined
+  const trimmed = href.trim()
+  const absolute = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed
+
+  let url: URL
+  try {
+    url = new URL(absolute, DUCKDUCKGO_LITE_ENDPOINT)
+  } catch {
+    return undefined
+  }
+
+  if (url.hostname === 'duckduckgo.com' || url.hostname.endsWith('.duckduckgo.com')) {
+    const target = url.searchParams.get('uddg')
+    if (target !== null) return normalizeHttpUrl(target)
+  }
+  return normalizeHttpUrl(url.toString())
+}
+
+/** POST JSON and decode a JSON object body. */
+async function postJson(request: HttpRequest): Promise<Record<string, unknown>> {
+  const text = await fetchText(request)
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch (error: unknown) {
+    throw new WebSearchError(
+      'INVALID_RESPONSE',
+      `${request.provider} search returned a non-JSON response.`,
+      { cause: error },
+    )
+  }
+  if (!isRecord(parsed)) {
+    throw new WebSearchError(
+      'INVALID_RESPONSE',
+      `${request.provider} search returned an unexpected JSON payload.`,
+    )
+  }
+  return parsed
+}
+
+/** Fetch text with per-provider timeout, cancellation, and error mapping. */
+async function fetchText(request: HttpRequest): Promise<string> {
   const controller = new AbortController()
   let timedOut = false
   const timer = setTimeout(() => {
@@ -153,7 +426,7 @@ async function requestSearch(request: SearchRequest): Promise<BochaWebSearchResp
     controller.abort()
   }, request.timeoutMs)
   const forwardAbort = (): void => controller.abort()
-  if (request.signal?.aborted === true) {
+  if (isAborted(request.signal)) {
     controller.abort()
   } else {
     request.signal?.addEventListener('abort', forwardAbort, { once: true })
@@ -163,90 +436,63 @@ async function requestSearch(request: SearchRequest): Promise<BochaWebSearchResp
     let response: Response
     try {
       response = await request.fetchImpl(request.endpoint, {
-        method: 'POST',
+        method: request.method,
         redirect: 'follow',
         signal: controller.signal,
-        headers: {
-          Authorization: `Bearer ${request.apiKey}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({
-          query: request.query,
-          count: request.maxResults,
-          summary: true,
-          freshness: FRESHNESS,
-        }),
+        headers: request.headers,
+        ...(request.body === undefined ? {} : { body: request.body }),
       })
     } catch (error: unknown) {
-      if (request.signal?.aborted === true) {
+      if (isAborted(request.signal)) {
         throw new WebSearchError('ABORTED', 'Web search was cancelled.', { cause: error })
       }
       if (timedOut) {
         throw new WebSearchError(
           'TIMEOUT',
-          `Search request timed out after ${request.timeoutMs}ms.`,
+          `${request.provider} search request timed out after ${request.timeoutMs}ms.`,
           { cause: error },
         )
       }
       throw new WebSearchError(
         'TRANSPORT_ERROR',
-        `Search request failed: ${errorMessage(error)}`,
+        `${request.provider} search request failed: ${errorMessage(error)}`,
         { cause: error },
       )
     }
 
     const text = await response.text()
     if (!response.ok) {
-      throw new WebSearchError('HTTP_ERROR', httpFailureMessage(response.status, text))
-    }
-
-    const payload = parsePayload(text)
-    if (payload.code !== undefined && payload.code !== 200) {
-      const detail = typeof payload.msg === 'string' && payload.msg.trim().length > 0
-        ? `: ${payload.msg.trim()}`
-        : ''
       throw new WebSearchError(
         'HTTP_ERROR',
-        `Bocha search failed with code ${payload.code}${detail}.`,
+        httpFailureMessage(request.provider, request.apiKeyHint, response.status, text),
       )
     }
-    return payload
+    return text
   } finally {
     clearTimeout(timer)
     request.signal?.removeEventListener('abort', forwardAbort)
   }
 }
 
-function parsePayload(text: string): BochaWebSearchResponse {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text)
-  } catch (error: unknown) {
-    throw new WebSearchError(
-      'INVALID_RESPONSE',
-      'Bocha search returned a non-JSON response.',
-      { cause: error },
-    )
-  }
-  if (!isRecord(parsed)) {
-    throw new WebSearchError('INVALID_RESPONSE', 'Bocha search returned an unexpected JSON payload.')
-  }
-  return parsed as BochaWebSearchResponse
-}
-
-function httpFailureMessage(status: number, body: string): string {
+function httpFailureMessage(
+  provider: string,
+  apiKeyHint: string | undefined,
+  status: number,
+  body: string,
+): string {
   const detail = providerMessage(body)
   const suffix = detail === undefined ? '' : `: ${detail}`
-  const hint = status === 401 || status === 403 ? ' Check BOCHA_API_KEY.' : ''
-  return `Bocha search failed with HTTP ${status}${suffix}.${hint}`
+  const hint = (status === 401 || status === 403) && apiKeyHint !== undefined
+    ? ` Check ${apiKeyHint}.`
+    : ''
+  return `${provider} search failed with HTTP ${status}${suffix}.${hint}`
 }
 
 function providerMessage(body: string): string | undefined {
   try {
     const parsed: unknown = JSON.parse(body)
     if (isRecord(parsed)) {
-      const message = parsed.msg ?? parsed.message
+      const message = parsed.msg ?? parsed.message ?? parsed.detail
       if (typeof message === 'string' && message.trim().length > 0) {
         return truncate(message.trim(), 200)
       }
@@ -321,12 +567,12 @@ function resolveEndpoint(endpoint: string): string {
   return parsed.toString()
 }
 
-function resolveApiKey(value: string | undefined): string {
-  const apiKey = (value ?? process.env.BOCHA_API_KEY ?? '').trim()
+function resolveApiKey(value: string | undefined, name: string, provider: string): string {
+  const apiKey = (value ?? process.env[name] ?? '').trim()
   if (apiKey.length === 0) {
     throw new WebSearchError(
       'MISSING_API_KEY',
-      'Web search requires the BOCHA_API_KEY environment variable.',
+      `${provider} web search requires the ${name} environment variable.`,
     )
   }
   return apiKey
@@ -358,4 +604,9 @@ function resolveFetch(fetchImpl: typeof fetch | undefined): typeof fetch {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** Read abort state through a call so control-flow narrowing cannot hide it. */
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true
 }

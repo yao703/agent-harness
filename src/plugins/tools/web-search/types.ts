@@ -44,6 +44,26 @@ export interface BochaWebPage {
   readonly summary?: string
 }
 
+/** One entry in AnySearch's `data` array. */
+export interface AnySearchItem {
+  /** Page title. */
+  readonly title?: string
+  /** Destination URL. */
+  readonly url?: string
+  /** Short extracted snippet. */
+  readonly snippet?: string
+}
+
+/** Response envelope returned by the AnySearch search endpoint. */
+export interface AnySearchResponse {
+  /** Provider status code; 0 marks success. */
+  readonly code?: number
+  /** Provider failure message. */
+  readonly message?: string | null
+  /** Ranked results. */
+  readonly data?: readonly AnySearchItem[]
+}
+
 /** Response envelope returned by the Bocha web-search endpoint. */
 export interface BochaWebSearchResponse {
   /** Provider status code; 200 marks success. */

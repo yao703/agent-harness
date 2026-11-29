@@ -14,8 +14,7 @@ import type { WebSearchOutput } from './types.ts'
 export const WEB_SEARCH_TOOL_NAME = 'web_search' as const
 
 export const WEB_SEARCH_TOOL_DESCRIPTION =
-  'Search the public web with the Bocha API, limited to the most recent month, '
-  + 'and return the top 5 results. '
+  'Search the public web and return the top 5 results. '
   + 'Results contain titles, URLs, and short summaries only. '
   + 'When the answer depends on details inside a page, call web_fetch with a result URL. '
   + 'Use this for current events, recent releases, prices, or facts that may have changed. '
@@ -91,13 +90,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export {
+  parseAnySearchResults,
   parseBochaResults,
+  parseDuckDuckGoLite,
   normalizeSearchQuery,
   searchWeb,
   WebSearchError,
 } from './search.ts'
 export type { WebSearchErrorCode, WebSearchOptions } from './search.ts'
 export type {
+  AnySearchItem,
+  AnySearchResponse,
   BochaWebPage,
   BochaWebSearchResponse,
   WebSearchInput,
