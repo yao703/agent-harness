@@ -63,6 +63,8 @@ const ANYSEARCH_ENDPOINT = 'https://api.anysearch.com/v1/search'
 const DUCKDUCKGO_LITE_ENDPOINT = 'https://lite.duckduckgo.com/lite/'
 const DEFAULT_MAX_RESULTS = 5
 const DEFAULT_TIMEOUT_MS = 12_000
+const DUCKDUCKGO_MAX_ATTEMPTS = 2
+const DUCKDUCKGO_RETRY_DELAY_MS = 250
 const MAX_QUERY_LENGTH = 400
 const FRESHNESS = 'oneMonth'
 const USER_AGENT =
@@ -235,7 +237,7 @@ async function searchDuckDuckGoLite(
     resolveEndpoint(context.options.duckDuckGoEndpoint ?? DUCKDUCKGO_LITE_ENDPOINT),
   )
   endpoint.searchParams.set('q', query)
-  const html = await fetchText({
+  const request: HttpRequest = {
     provider: 'DuckDuckGo Lite',
     endpoint: endpoint.toString(),
     method: 'GET',
@@ -249,8 +251,29 @@ async function searchDuckDuckGoLite(
     fetchImpl: context.fetchImpl,
     timeoutMs: context.timeoutMs,
     signal: context.signal,
-  })
-  return parseDuckDuckGoLite(html, context.maxResults)
+  }
+
+  let lastError: unknown
+  for (let attempt = 0; attempt < DUCKDUCKGO_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      return parseDuckDuckGoLite(await fetchText(request), context.maxResults)
+    } catch (error: unknown) {
+      if (error instanceof WebSearchError && error.code === 'ABORTED') throw error
+      lastError = error
+      if (!isRetryableNetworkError(error) || attempt + 1 >= DUCKDUCKGO_MAX_ATTEMPTS) break
+      await delay(DUCKDUCKGO_RETRY_DELAY_MS, context.signal)
+      if (isAborted(context.signal)) {
+        throw new WebSearchError('ABORTED', 'Web search was cancelled.')
+      }
+    }
+  }
+
+  if (lastError instanceof WebSearchError) throw lastError
+  throw new WebSearchError(
+    'TRANSPORT_ERROR',
+    `DuckDuckGo Lite search failed: ${errorMessage(lastError)}`,
+    { cause: lastError },
+  )
 }
 
 /**
@@ -311,17 +334,12 @@ export function parseAnySearchResults(
   payload: AnySearchResponse,
   maximum = DEFAULT_MAX_RESULTS,
 ): WebSearchResult[] {
-  const items = payload.data
+  const items = extractAnySearchItems(payload.data)
   if (items === undefined) {
     throw new WebSearchError(
       'INVALID_RESPONSE',
-      'AnySearch search response did not contain a data array.',
-    )
-  }
-  if (!Array.isArray(items)) {
-    throw new WebSearchError(
-      'INVALID_RESPONSE',
-      'AnySearch search response contained a non-array data field.',
+      'AnySearch search response did not contain a recognizable result array '
+        + '(data, data.results, data.webPages, data.items, or data.list).',
     )
   }
 
@@ -330,20 +348,40 @@ export function parseAnySearchResults(
 
   for (const item of items) {
     if (results.length >= maximum) break
-    if (item === null || typeof item !== 'object') continue
-    const title = typeof item.title === 'string' ? cleanText(item.title) : ''
-    const url = typeof item.url === 'string' ? normalizeHttpUrl(item.url) : undefined
+    if (!isRecord(item)) continue
+    const title = typeof item['title'] === 'string' ? cleanText(item['title']) : ''
+    const url = typeof item['url'] === 'string' ? normalizeHttpUrl(item['url']) : undefined
     if (title.length === 0 || url === undefined || seen.has(url)) continue
 
     seen.add(url)
     results.push({
       title,
       url,
-      snippet: typeof item.snippet === 'string' ? cleanText(item.snippet) : '',
+      snippet: typeof item['snippet'] === 'string' ? cleanText(item['snippet']) : '',
     })
   }
 
   return results
+}
+
+/** Accept a flat array or common nested result envelopes. */
+function extractAnySearchItems(data: unknown): readonly unknown[] | undefined {
+  if (Array.isArray(data)) return data
+  if (!isRecord(data)) return undefined
+
+  for (const key of ['results', 'items', 'list'] as const) {
+    const candidate = data[key]
+    if (Array.isArray(candidate)) return candidate
+  }
+
+  const webPages = data['webPages']
+  if (Array.isArray(webPages)) return webPages
+  if (isRecord(webPages)) {
+    const value = webPages['value']
+    if (Array.isArray(value)) return value
+  }
+
+  return undefined
 }
 
 /**
@@ -609,4 +647,27 @@ function errorMessage(error: unknown): string {
 /** Read abort state through a call so control-flow narrowing cannot hide it. */
 function isAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true
+}
+
+/** Retry only transient transport failures, not HTTP or response errors. */
+function isRetryableNetworkError(error: unknown): boolean {
+  if (!(error instanceof WebSearchError)) return true
+  return error.code === 'TRANSPORT_ERROR' || error.code === 'TIMEOUT'
+}
+
+/** Wait before a retry, waking early when the task is cancelled. */
+function delay(milliseconds: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise(resolve => {
+    if (isAborted(signal)) {
+      resolve()
+      return
+    }
+    const timer = setTimeout(finish, milliseconds)
+    function finish(): void {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', finish)
+      resolve()
+    }
+    signal?.addEventListener('abort', finish, { once: true })
+  })
 }

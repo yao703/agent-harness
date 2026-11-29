@@ -44,7 +44,7 @@ export interface BochaWebPage {
   readonly summary?: string
 }
 
-/** One entry in AnySearch's `data` array. */
+/** One entry in AnySearch's result arrays. */
 export interface AnySearchItem {
   /** Page title. */
   readonly title?: string
@@ -54,14 +54,28 @@ export interface AnySearchItem {
   readonly snippet?: string
 }
 
+/** Envelope that may wrap AnySearch result arrays. */
+export interface AnySearchDataEnvelope {
+  /** Direct results array. */
+  readonly results?: readonly AnySearchItem[]
+  /** Bocha-style pages array or wrapper. */
+  readonly webPages?: readonly AnySearchItem[] | { readonly value?: readonly AnySearchItem[] }
+  /** Generic items array. */
+  readonly items?: readonly AnySearchItem[]
+  /** Generic list array. */
+  readonly list?: readonly AnySearchItem[]
+}
+
 /** Response envelope returned by the AnySearch search endpoint. */
 export interface AnySearchResponse {
   /** Provider status code; 0 marks success. */
   readonly code?: number
   /** Provider failure message. */
   readonly message?: string | null
-  /** Ranked results. */
-  readonly data?: readonly AnySearchItem[]
+  /** Provider failure message alias. */
+  readonly msg?: string | null
+  /** Result array, or an envelope wrapping it. */
+  readonly data?: readonly AnySearchItem[] | AnySearchDataEnvelope
 }
 
 /** Response envelope returned by the Bocha web-search endpoint. */

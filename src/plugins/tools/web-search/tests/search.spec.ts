@@ -36,9 +36,11 @@ const BOCHA_SUCCESS = JSON.stringify({
 
 const ANYSEARCH_SUCCESS = JSON.stringify({
   code: 0,
-  data: [
-    { title: 'AnySearch 结果', url: 'https://anysearch.example/a', snippet: '任意摘要' },
-  ],
+  data: {
+    results: [
+      { title: 'AnySearch 结果', url: 'https://anysearch.example/a', snippet: '任意摘要' },
+    ],
+  },
 })
 
 const ANYSEARCH_FAILURE = JSON.stringify({ code: 500, message: 'upstream error' })
@@ -114,7 +116,27 @@ describe('parseAnySearchResults', () => {
     ])
   })
 
-  it('rejects a response without a data array', () => {
+  it('unwraps nested data.results and data.webPages.value envelopes', () => {
+    expect(parseAnySearchResults({
+      code: 0,
+      data: { results: [{ title: 'R', url: 'https://example.com/r', snippet: 's' }] },
+    })).toEqual([
+      { title: 'R', url: 'https://example.com/r', snippet: 's' },
+    ])
+
+    expect(parseAnySearchResults({
+      code: 0,
+      data: {
+        webPages: {
+          value: [{ title: 'W', url: 'https://example.com/w', snippet: 'w' }],
+        },
+      },
+    })).toEqual([
+      { title: 'W', url: 'https://example.com/w', snippet: 'w' },
+    ])
+  })
+
+  it('rejects a response without a recognizable result array', () => {
     expect(() => parseAnySearchResults({ code: 0 })).toThrow(WebSearchError)
   })
 })
@@ -172,6 +194,48 @@ describe('searchWeb failover', () => {
       'https://example.org/beta',
     ])
     expect(warn).toHaveBeenCalledTimes(2)
+  })
+
+  it('retries DuckDuckGo Lite after a transport failure', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    let duckDuckGoCalls = 0
+    const fetchImpl: typeof fetch = async input => {
+      const url = requestUrl(input)
+      if (url.startsWith('https://bocha.example')) {
+        return new Response('quota exceeded', { status: 403 })
+      }
+      if (url.startsWith('https://anysearch.example')) {
+        return new Response(ANYSEARCH_FAILURE, { status: 200 })
+      }
+      duckDuckGoCalls += 1
+      if (duckDuckGoCalls === 1) throw new Error('fetch failed')
+      return new Response(DDG_HTML, {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      })
+    }
+    const output = await searchWeb('湛江 天气', { ...BOCHA_OPTIONS, fetch: fetchImpl })
+    expect(duckDuckGoCalls).toBe(2)
+    expect(output.results).toHaveLength(2)
+  })
+
+  it('reports ALL_PROVIDERS_FAILED after DuckDuckGo Lite retries are exhausted', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    let duckDuckGoCalls = 0
+    const fetchImpl: typeof fetch = async input => {
+      const url = requestUrl(input)
+      if (url.startsWith('https://bocha.example')) {
+        return new Response('quota exceeded', { status: 403 })
+      }
+      if (url.startsWith('https://anysearch.example')) {
+        return new Response(ANYSEARCH_FAILURE, { status: 200 })
+      }
+      duckDuckGoCalls += 1
+      throw new Error('fetch failed')
+    }
+    await expect(searchWeb('湛江 天气', { ...BOCHA_OPTIONS, fetch: fetchImpl }))
+      .rejects.toMatchObject({ code: 'ALL_PROVIDERS_FAILED' })
+    expect(duckDuckGoCalls).toBe(2)
   })
 
   it('reports a unified error when every provider fails', async () => {

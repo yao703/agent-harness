@@ -99,6 +99,7 @@ export {
 } from './search.ts'
 export type { WebSearchErrorCode, WebSearchOptions } from './search.ts'
 export type {
+  AnySearchDataEnvelope,
   AnySearchItem,
   AnySearchResponse,
   BochaWebPage,
