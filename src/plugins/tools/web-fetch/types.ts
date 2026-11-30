@@ -36,7 +36,7 @@ export class WebFetchError extends Error {
 export interface WebFetchOptions {
   /** Fetch implementation; production uses the global fetch. */
   readonly fetch?: typeof fetch
-  /** Whole-request timeout in milliseconds; defaults to 10 seconds. */
+  /** Whole-request timeout in milliseconds; defaults to 5 seconds. */
   readonly timeoutMs?: number
   /** Maximum number of cleaned body characters; defaults to 2000. */
   readonly maxChars?: number

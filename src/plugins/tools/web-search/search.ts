@@ -46,6 +46,10 @@ export interface WebSearchOptions {
   readonly endpoint?: string
   /** Bocha API key; defaults to `BOCHA_API_KEY` from the environment. */
   readonly apiKey?: string
+  /** DeepSeek endpoint; defaults to the DeepSeek search API. */
+  readonly deepSeekEndpoint?: string
+  /** DeepSeek API key; defaults to `DEEPSEEK_API_KEY` from the environment. */
+  readonly deepSeekApiKey?: string
   /** AnySearch endpoint; defaults to the anonymous AnySearch API. */
   readonly anySearchEndpoint?: string
   /** DuckDuckGo Lite endpoint; defaults to the Lite HTML search page. */
@@ -59,6 +63,7 @@ export interface WebSearchOptions {
 }
 
 const BOCHA_ENDPOINT = 'https://api.bochaai.com/v1/web-search'
+const DEEPSEEK_SEARCH_ENDPOINT = 'https://api.deepseek.com/v1/tools/search'
 const ANYSEARCH_ENDPOINT = 'https://api.anysearch.com/v1/search'
 const DUCKDUCKGO_LITE_ENDPOINT = 'https://lite.duckduckgo.com/lite/'
 const DEFAULT_MAX_RESULTS = 5
@@ -67,6 +72,11 @@ const DUCKDUCKGO_MAX_ATTEMPTS = 2
 const DUCKDUCKGO_RETRY_DELAY_MS = 250
 const MAX_QUERY_LENGTH = 400
 const FRESHNESS = 'oneMonth'
+const GLOSSARY_INTENT_PATTERN = /梗|什么意思|啥意思|为什么火|为何火|怎么火|meme/i
+const DEFINITION_INTENT_PATTERN = /什么意思|啥意思|含义|定义/
+const GLOSSARY_SOURCE_PATTERN = /知乎|百科/
+const GLOSSARY_EXPLANATION_SUFFIX = ' 解释 出处 知乎 百科'
+const GLOSSARY_DEFINITION_SUFFIX = ' 含义 出处 知乎 百科'
 const USER_AGENT =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
   + '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
@@ -104,6 +114,7 @@ export async function searchWeb(
   options: WebSearchOptions = {},
 ): Promise<WebSearchOutput> {
   const normalizedQuery = normalizeQuery(query)
+  const providerQuery = addGlossaryHints(normalizedQuery)
   const maxResults = resolveMaxResults(options.maxResults)
   const timeoutMs = resolveTimeout(options.timeoutMs)
   const fetchImpl = resolveFetch(options.fetch)
@@ -119,17 +130,31 @@ export async function searchWeb(
     signal: options.signal,
     options,
   }
+
   const providers: readonly Provider[] = [
-    { name: 'Bocha', search: () => searchBocha(normalizedQuery, context) },
-    { name: 'AnySearch', search: () => searchAnySearch(normalizedQuery, context) },
-    { name: 'DuckDuckGo Lite', search: () => searchDuckDuckGoLite(normalizedQuery, context) },
+    { name: 'Bocha', search: () => searchBocha(providerQuery, context) },
+    { name: 'DeepSeek', search: () => searchDeepSeek(providerQuery, context) },
+    { name: 'AnySearch', search: () => searchAnySearch(providerQuery, context) },
+    { name: 'DuckDuckGo Lite', search: () => searchDuckDuckGoLite(providerQuery, context) },
   ]
 
   const failures: string[] = []
+  let emptyResults: WebSearchResult[] | undefined
   for (const [index, provider] of providers.entries()) {
     try {
       const results = await provider.search()
-      return { query: normalizedQuery, results, resultCount: results.length }
+      if (results.length > 0) {
+        return { query: normalizedQuery, results, resultCount: results.length }
+      }
+
+      emptyResults = results
+      failures.push(`${provider.name}: returned no results`)
+      const next = providers[index + 1]
+      if (next !== undefined) {
+        console.warn(
+          `[web_search] ${provider.name} 未返回结果；自动降级到 ${next.name}。`,
+        )
+      }
     } catch (error: unknown) {
       if (error instanceof WebSearchError && error.code === 'ABORTED') throw error
       if (isAborted(options.signal)) {
@@ -145,6 +170,10 @@ export async function searchWeb(
         )
       }
     }
+  }
+
+  if (emptyResults !== undefined) {
+    return { query: normalizedQuery, results: emptyResults, resultCount: 0 }
   }
 
   throw new WebSearchError(
@@ -192,6 +221,42 @@ async function searchBocha(
     )
   }
   return parseBochaResults(payload as BochaWebSearchResponse, context.maxResults)
+}
+
+/** Second provider: DeepSeek tools search JSON API. */
+async function searchDeepSeek(
+  query: string,
+  context: ProviderContext,
+): Promise<WebSearchResult[]> {
+  const endpoint = resolveEndpoint(
+    context.options.deepSeekEndpoint ?? DEEPSEEK_SEARCH_ENDPOINT,
+  )
+  const apiKey = resolveApiKey(
+    context.options.deepSeekApiKey,
+    'DEEPSEEK_API_KEY',
+    'DeepSeek',
+  )
+
+  const payload = await postJson({
+    provider: 'DeepSeek',
+    endpoint,
+    method: 'POST',
+    apiKeyHint: 'DEEPSEEK_API_KEY',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      query,
+      count: context.maxResults,
+    }),
+    fetchImpl: context.fetchImpl,
+    timeoutMs: context.timeoutMs,
+    signal: context.signal,
+  })
+
+  return parseDeepSeekResults(payload, context.maxResults)
 }
 
 /** Fallback provider: anonymous AnySearch JSON API. */
@@ -319,6 +384,67 @@ export function parseBochaResults(
       title,
       url,
       snippet: typeof summary === 'string' ? cleanText(summary) : '',
+    })
+  }
+
+  return results
+}
+
+/**
+ * Extract ranked pages from a DeepSeek search response.
+ *
+ * The official `tools/search` endpoint returns `data` holding a result array,
+ * while gateways may wrap it under `data.results`. This parser accepts both
+ * without depending on gateway-specific fields.
+ */
+export function parseDeepSeekResults(
+  payload: Record<string, unknown>,
+  maximum = DEFAULT_MAX_RESULTS,
+): WebSearchResult[] {
+  const data = payload['data']
+  let items: readonly unknown[] | undefined
+
+  if (Array.isArray(data)) {
+    items = data
+  } else if (isRecord(data)) {
+    const results = data['results']
+    if (Array.isArray(results)) {
+      items = results
+    } else {
+      const webPages = data['webPages']
+      if (isRecord(webPages)) {
+        const value = webPages['value']
+        if (Array.isArray(value)) items = value
+      }
+    }
+  } else {
+    const results = payload['results']
+    if (Array.isArray(results)) items = results
+  }
+
+  if (items === undefined) {
+    throw new WebSearchError(
+      'INVALID_RESPONSE',
+      'DeepSeek search response did not contain a recognizable result array '
+        + '(data, data.results, or data.webPages.value).',
+    )
+  }
+
+  const results: WebSearchResult[] = []
+  const seen = new Set<string>()
+
+  for (const item of items) {
+    if (results.length >= maximum) break
+    if (!isRecord(item)) continue
+    const title = firstString(item, ['title', 'name']) ?? ''
+    const url = normalizeHttpUrl(firstString(item, ['url', 'link']) ?? '')
+    if (title.length === 0 || url === undefined || seen.has(url)) continue
+
+    seen.add(url)
+    results.push({
+      title: cleanText(title),
+      url,
+      snippet: cleanText(firstString(item, ['snippet', 'summary', 'content']) ?? ''),
     })
   }
 
@@ -564,6 +690,32 @@ function truncate(text: string, maximum: number): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function firstString(
+  record: Record<string, unknown>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    const value = record[key]
+    if (typeof value === 'string' && value.trim().length > 0) {
+      return value
+    }
+  }
+  return undefined
+}
+
+/** Append definition-oriented terms to slang queries before provider calls. */
+function addGlossaryHints(query: string): string {
+  if (!GLOSSARY_INTENT_PATTERN.test(query)) return query
+  if (GLOSSARY_SOURCE_PATTERN.test(query)) return query
+
+  const suffix = DEFINITION_INTENT_PATTERN.test(query)
+    ? GLOSSARY_DEFINITION_SUFFIX
+    : GLOSSARY_EXPLANATION_SUFFIX
+  const available = MAX_QUERY_LENGTH - suffix.length
+  if (available <= 0) return query
+  return `${query.slice(0, available).trimEnd()}${suffix}`
 }
 
 function normalizeQuery(query: string): string {

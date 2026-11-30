@@ -44,6 +44,22 @@ const ANYSEARCH_SUCCESS = JSON.stringify({
 })
 
 const ANYSEARCH_FAILURE = JSON.stringify({ code: 500, message: 'upstream error' })
+const ANYSEARCH_EMPTY = JSON.stringify({ code: 0, data: { results: [] } })
+
+const BOCHA_EMPTY = JSON.stringify({
+  code: 200,
+  data: { webPages: { value: [] } },
+})
+
+const DEEPSEEK_SUCCESS = JSON.stringify({
+  data: {
+    results: [
+      { title: 'DeepSeek 结果', url: 'https://deepseek.example/a', snippet: '深度摘要' },
+    ],
+  },
+})
+
+const DEEPSEEK_EMPTY = JSON.stringify({ data: { results: [] } })
 
 function requestUrl(input: string | URL | Request): string {
   if (typeof input === 'string') return input
@@ -72,6 +88,8 @@ function createFetch(routes: ReadonlyArray<{
 const BOCHA_OPTIONS = {
   endpoint: 'https://bocha.example/search',
   apiKey: 'test-key',
+  deepSeekEndpoint: 'https://deepseek.example/search',
+  deepSeekApiKey: 'test-key',
   anySearchEndpoint: 'https://anysearch.example/v1/search',
   duckDuckGoEndpoint: 'https://ddg.example/lite/',
 }
@@ -166,10 +184,68 @@ describe('searchWeb failover', () => {
     expect(output.results[0]?.url).toBe('https://bocha.example/a')
   })
 
-  it('falls back to AnySearch when Bocha fails', async () => {
+  it('adds definition hints to slang queries', async () => {
+    const bodies: string[] = []
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = requestUrl(input)
+      if (url.startsWith('https://bocha.example')) {
+        bodies.push(String(init?.body ?? ''))
+        return new Response(BOCHA_SUCCESS, { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const definition = await searchWeb('班味 是什么意思', {
+      ...BOCHA_OPTIONS,
+      fetch: fetchImpl,
+    })
+    const explanation = await searchWeb('City不City 为什么火', {
+      ...BOCHA_OPTIONS,
+      fetch: fetchImpl,
+    })
+
+    expect(definition.query).toBe('班味是什么意思')
+    expect(JSON.parse(bodies[0] ?? '{}')).toMatchObject({
+      query: '班味是什么意思 含义 出处 知乎 百科',
+    })
+    expect(explanation.query).toBe('City不City 为什么火')
+    expect(JSON.parse(bodies[1] ?? '{}')).toMatchObject({
+      query: 'City不City 为什么火 解释 出处 知乎 百科',
+    })
+  })
+
+  it('falls back to DeepSeek when Bocha returns no results', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const fetchImpl = createFetch([
+      { match: 'https://bocha.example', status: 200, body: BOCHA_EMPTY },
+      { match: 'https://deepseek.example', status: 200, body: DEEPSEEK_SUCCESS },
+    ])
+    const output = await searchWeb('班味 是什么意思', { ...BOCHA_OPTIONS, fetch: fetchImpl })
+    expect(output.results.map(result => result.url)).toEqual([
+      'https://deepseek.example/a',
+    ])
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(String(warn.mock.calls[0]?.[0])).toContain('DeepSeek')
+  })
+
+  it('returns no results only after every provider returns no matches', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const fetchImpl = createFetch([
+      { match: 'https://bocha.example', status: 200, body: BOCHA_EMPTY },
+      { match: 'https://deepseek.example', status: 200, body: DEEPSEEK_EMPTY },
+      { match: 'https://anysearch.example', status: 200, body: ANYSEARCH_EMPTY },
+      { match: 'https://ddg.example', status: 200, body: '<html></html>' },
+    ])
+    const output = await searchWeb('班味 是什么意思', { ...BOCHA_OPTIONS, fetch: fetchImpl })
+    expect(output.resultCount).toBe(0)
+    expect(warn).toHaveBeenCalledTimes(3)
+  })
+
+  it('falls back to AnySearch when Bocha and DeepSeek fail', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const fetchImpl = createFetch([
       { match: 'https://bocha.example', status: 429, body: 'rate limited' },
+      { match: 'https://deepseek.example', status: 429, body: 'rate limited' },
       { match: 'https://anysearch.example', status: 200, body: ANYSEARCH_SUCCESS },
       { match: 'https://ddg.example', status: 200, body: DDG_HTML },
     ])
@@ -177,14 +253,17 @@ describe('searchWeb failover', () => {
     expect(output.results.map(result => result.url)).toEqual([
       'https://anysearch.example/a',
     ])
-    expect(warn).toHaveBeenCalledTimes(1)
-    expect(String(warn.mock.calls[0]?.[0])).toContain('AnySearch')
+    expect(warn).toHaveBeenCalledTimes(2)
+    const messages = warn.mock.calls.map(call => String(call[0])).join(' | ')
+    expect(messages).toContain('DeepSeek')
+    expect(messages).toContain('AnySearch')
   })
 
-  it('falls back to DuckDuckGo Lite when Bocha and AnySearch fail', async () => {
+  it('falls back to DuckDuckGo Lite when Bocha, DeepSeek, and AnySearch fail', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const fetchImpl = createFetch([
       { match: 'https://bocha.example', status: 403, body: 'quota exceeded' },
+      { match: 'https://deepseek.example', status: 403, body: 'quota exceeded' },
       { match: 'https://anysearch.example', status: 200, body: ANYSEARCH_FAILURE },
       { match: 'https://ddg.example', status: 200, body: DDG_HTML },
     ])
@@ -193,7 +272,7 @@ describe('searchWeb failover', () => {
       'https://example.com/alpha',
       'https://example.org/beta',
     ])
-    expect(warn).toHaveBeenCalledTimes(2)
+    expect(warn).toHaveBeenCalledTimes(3)
   })
 
   it('retries DuckDuckGo Lite after a transport failure', async () => {
@@ -202,6 +281,9 @@ describe('searchWeb failover', () => {
     const fetchImpl: typeof fetch = async input => {
       const url = requestUrl(input)
       if (url.startsWith('https://bocha.example')) {
+        return new Response('quota exceeded', { status: 403 })
+      }
+      if (url.startsWith('https://deepseek.example')) {
         return new Response('quota exceeded', { status: 403 })
       }
       if (url.startsWith('https://anysearch.example')) {
@@ -227,6 +309,9 @@ describe('searchWeb failover', () => {
       if (url.startsWith('https://bocha.example')) {
         return new Response('quota exceeded', { status: 403 })
       }
+      if (url.startsWith('https://deepseek.example')) {
+        return new Response('quota exceeded', { status: 403 })
+      }
       if (url.startsWith('https://anysearch.example')) {
         return new Response(ANYSEARCH_FAILURE, { status: 200 })
       }
@@ -242,6 +327,7 @@ describe('searchWeb failover', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {})
     const fetchImpl = createFetch([
       { match: 'https://bocha.example', status: 403, body: 'quota exceeded' },
+      { match: 'https://deepseek.example', status: 403, body: 'quota exceeded' },
       { match: 'https://anysearch.example', status: 200, body: ANYSEARCH_FAILURE },
       { match: 'https://ddg.example', status: 500, body: 'boom' },
     ])

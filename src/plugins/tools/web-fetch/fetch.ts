@@ -11,7 +11,7 @@ import { cleanHtml, cleanPlainText } from './html.ts'
 import { WebFetchError } from './types.ts'
 import type { WebFetchOptions, WebFetchOutput } from './types.ts'
 
-const DEFAULT_TIMEOUT_MS = 10_000
+const DEFAULT_TIMEOUT_MS = 5_000
 const DEFAULT_MAX_CHARS = 2_000
 const USER_AGENT =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
@@ -164,7 +164,7 @@ function classifyRequestFailure(
     return new WebFetchError('ABORTED', 'Web fetch was cancelled.', { cause: error })
   }
   if (timedOut) {
-    return new WebFetchError('TIMEOUT', `网页请求超时（超过 ${timeoutMs}ms）。`, {
+    return new WebFetchError('TIMEOUT', `网页请求超时（超过 ${timeoutMs}ms），请换一个链接或稍后重试。`, {
       cause: error,
     })
   }
