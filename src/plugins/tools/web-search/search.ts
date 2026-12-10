@@ -1,17 +1,19 @@
 /**
  * Multi-provider web search client.
  *
- * Bocha is the primary provider. When a request fails (for example on 403
- * quota, 429 rate limiting, or a network timeout) the client logs a warning
- * and falls back to the next provider. Every provider maps its own response
- * onto the same {@link WebSearchOutput} shape. Missing API keys are treated as
- * provider failures so failover still runs.
+ * Firecrawl is the primary provider because it can return page Markdown in the
+ * same response. When a request fails (for example on 403 quota, 429 rate
+ * limiting, or a network timeout) the client logs a warning and falls back to
+ * the next provider. Every provider maps its own response onto the same
+ * {@link WebSearchOutput} shape. Missing API keys are treated as provider
+ * failures so failover still runs.
  */
 
 import { load } from 'cheerio'
 import type {
   AnySearchResponse,
   BochaWebSearchResponse,
+  FirecrawlSearchResponse,
   WebSearchOutput,
   WebSearchResult,
 } from './types.ts'
@@ -42,6 +44,10 @@ export class WebSearchError extends Error {
 export interface WebSearchOptions {
   /** Fetch implementation; production uses the global fetch. */
   readonly fetch?: typeof fetch
+  /** Firecrawl endpoint; defaults to the Firecrawl v2 search API. */
+  readonly firecrawlEndpoint?: string
+  /** Firecrawl API key; defaults to `FIRECRAWL_API_KEY` from the environment. */
+  readonly firecrawlApiKey?: string
   /** Bocha endpoint; defaults to the Bocha web-search API. */
   readonly endpoint?: string
   /** Bocha API key; defaults to `BOCHA_API_KEY` from the environment. */
@@ -62,6 +68,8 @@ export interface WebSearchOptions {
   readonly signal?: AbortSignal
 }
 
+const FIRECRAWL_SEARCH_ENDPOINT = 'https://api.firecrawl.dev/v2/search'
+const FIRECRAWL_RESULT_LIMIT = 5
 const BOCHA_ENDPOINT = 'https://api.bochaai.com/v1/web-search'
 const DEEPSEEK_SEARCH_ENDPOINT = 'https://api.deepseek.com/v1/tools/search'
 const ANYSEARCH_ENDPOINT = 'https://api.anysearch.com/v1/search'
@@ -131,9 +139,11 @@ export async function searchWeb(
     options,
   }
 
+  // Firecrawl 返回 markdown 正文，优先使用；其余 provider 依次降级。
   const providers: readonly Provider[] = [
-    { name: 'Bocha', search: () => searchBocha(providerQuery, context) },
+    { name: 'Firecrawl', search: () => searchFirecrawl(providerQuery, context) },
     { name: 'DeepSeek', search: () => searchDeepSeek(providerQuery, context) },
+    { name: 'Bocha', search: () => searchBocha(providerQuery, context) },
     { name: 'AnySearch', search: () => searchAnySearch(providerQuery, context) },
     { name: 'DuckDuckGo Lite', search: () => searchDuckDuckGoLite(providerQuery, context) },
   ]
@@ -182,7 +192,80 @@ export async function searchWeb(
   )
 }
 
-/** Primary provider: one authenticated Bocha JSON POST per query. */
+/** Primary provider: Firecrawl v2 search with Markdown page bodies. */
+async function searchFirecrawl(
+  query: string,
+  context: ProviderContext,
+): Promise<WebSearchResult[]> {
+  const endpoint = resolveEndpoint(
+    context.options.firecrawlEndpoint ?? FIRECRAWL_SEARCH_ENDPOINT,
+  )
+  const apiKey = resolveApiKey(
+    context.options.firecrawlApiKey,
+    'FIRECRAWL_API_KEY',
+    'Firecrawl',
+  )
+
+  const payload = await postJson({
+    provider: 'Firecrawl',
+    endpoint,
+    method: 'POST',
+    apiKeyHint: 'FIRECRAWL_API_KEY',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      query,
+      limit: FIRECRAWL_RESULT_LIMIT,
+      scrapeOptions: { formats: ['markdown'] },
+    }),
+    fetchImpl: context.fetchImpl,
+    timeoutMs: context.timeoutMs,
+    signal: context.signal,
+  })
+
+  return parseFirecrawlResults(payload as FirecrawlSearchResponse, context.maxResults)
+}
+
+/** Fallback provider: DeepSeek tools search JSON API. */
+async function searchDeepSeek(
+  query: string,
+  context: ProviderContext,
+): Promise<WebSearchResult[]> {
+  const endpoint = resolveEndpoint(
+    context.options.deepSeekEndpoint ?? DEEPSEEK_SEARCH_ENDPOINT,
+  )
+  const apiKey = resolveApiKey(
+    context.options.deepSeekApiKey,
+    'DEEPSEEK_API_KEY',
+    'DeepSeek',
+  )
+
+  const payload = await postJson({
+    provider: 'DeepSeek',
+    endpoint,
+    method: 'POST',
+    apiKeyHint: 'DEEPSEEK_API_KEY',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      query,
+      count: context.maxResults,
+    }),
+    fetchImpl: context.fetchImpl,
+    timeoutMs: context.timeoutMs,
+    signal: context.signal,
+  })
+
+  return parseDeepSeekResults(payload, context.maxResults)
+}
+
+/** Fallback provider: one authenticated Bocha JSON POST per query. */
 async function searchBocha(
   query: string,
   context: ProviderContext,
@@ -221,42 +304,6 @@ async function searchBocha(
     )
   }
   return parseBochaResults(payload as BochaWebSearchResponse, context.maxResults)
-}
-
-/** Second provider: DeepSeek tools search JSON API. */
-async function searchDeepSeek(
-  query: string,
-  context: ProviderContext,
-): Promise<WebSearchResult[]> {
-  const endpoint = resolveEndpoint(
-    context.options.deepSeekEndpoint ?? DEEPSEEK_SEARCH_ENDPOINT,
-  )
-  const apiKey = resolveApiKey(
-    context.options.deepSeekApiKey,
-    'DEEPSEEK_API_KEY',
-    'DeepSeek',
-  )
-
-  const payload = await postJson({
-    provider: 'DeepSeek',
-    endpoint,
-    method: 'POST',
-    apiKeyHint: 'DEEPSEEK_API_KEY',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify({
-      query,
-      count: context.maxResults,
-    }),
-    fetchImpl: context.fetchImpl,
-    timeoutMs: context.timeoutMs,
-    signal: context.signal,
-  })
-
-  return parseDeepSeekResults(payload, context.maxResults)
 }
 
 /** Fallback provider: anonymous AnySearch JSON API. */
@@ -339,6 +386,58 @@ async function searchDuckDuckGoLite(
     `DuckDuckGo Lite search failed: ${errorMessage(lastError)}`,
     { cause: lastError },
   )
+}
+
+/**
+ * Extract ranked pages from one Firecrawl v2 response envelope.
+ *
+ * Firecrawl may return a `description` or only scraped `markdown`; the latter
+ * is truncated to 500 characters so search results do not flood the model.
+ * Exported for tests; accepts the provider's decoded JSON body.
+ */
+export function parseFirecrawlResults(
+  payload: FirecrawlSearchResponse,
+  maximum = DEFAULT_MAX_RESULTS,
+): WebSearchResult[] {
+  const web = payload.data?.web
+  if (web === undefined) {
+    throw new WebSearchError(
+      'INVALID_RESPONSE',
+      'Firecrawl search response did not contain data.web.',
+    )
+  }
+  if (!Array.isArray(web)) {
+    throw new WebSearchError(
+      'INVALID_RESPONSE',
+      'Firecrawl search response contained a non-array data.web.',
+    )
+  }
+
+  const results: WebSearchResult[] = []
+  const seen = new Set<string>()
+
+  for (const page of web) {
+    if (results.length >= maximum) break
+    if (!isRecord(page)) continue
+    const title = typeof page.title === 'string' ? cleanText(page.title) : ''
+    const url = typeof page.url === 'string' ? normalizeHttpUrl(page.url) : undefined
+    if (title.length === 0 || url === undefined || seen.has(url)) continue
+
+    const description = typeof page.description === 'string'
+      ? cleanText(page.description)
+      : ''
+    const markdown = typeof page.markdown === 'string'
+      ? cleanText(page.markdown).slice(0, 500)
+      : ''
+    seen.add(url)
+    results.push({
+      title,
+      url,
+      snippet: description.length > 0 ? description : markdown,
+    })
+  }
+
+  return results
 }
 
 /**

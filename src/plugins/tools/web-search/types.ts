@@ -44,6 +44,29 @@ export interface BochaWebPage {
   readonly summary?: string
 }
 
+/** One entry in Firecrawl's `data.web` array. */
+export interface FirecrawlWebResult {
+  /** Page title. */
+  readonly title?: string
+  /** Destination URL. */
+  readonly url?: string
+  /** Short description supplied by Firecrawl. */
+  readonly description?: string
+  /** Scraped page body in Markdown format. */
+  readonly markdown?: string
+}
+
+/** Response envelope returned by the Firecrawl v2 search endpoint. */
+export interface FirecrawlSearchResponse {
+  /** Whether Firecrawl completed the search successfully. */
+  readonly success?: boolean
+  /** Search payload. */
+  readonly data?: {
+    /** Ranked web results. */
+    readonly web?: readonly FirecrawlWebResult[]
+  }
+}
+
 /** One entry in AnySearch's result arrays. */
 export interface AnySearchItem {
   /** Page title. */

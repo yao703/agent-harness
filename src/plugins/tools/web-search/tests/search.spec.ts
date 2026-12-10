@@ -3,6 +3,7 @@ import {
   parseAnySearchResults,
   parseBochaResults,
   parseDuckDuckGoLite,
+  parseFirecrawlResults,
   searchWeb,
   WebSearchError,
 } from '../search.ts'
@@ -33,6 +34,22 @@ const BOCHA_SUCCESS = JSON.stringify({
     },
   },
 })
+
+const FIRECRAWL_SUCCESS = JSON.stringify({
+  success: true,
+  data: {
+    web: [
+      {
+        title: 'Firecrawl 结果',
+        url: 'https://firecrawl.example/a',
+        description: '网页正文摘要',
+        markdown: '# 很长的正文',
+      },
+    ],
+  },
+})
+
+const FIRECRAWL_EMPTY = JSON.stringify({ success: true, data: { web: [] } })
 
 const ANYSEARCH_SUCCESS = JSON.stringify({
   code: 0,
@@ -86,6 +103,8 @@ function createFetch(routes: ReadonlyArray<{
 }
 
 const BOCHA_OPTIONS = {
+  firecrawlEndpoint: 'https://firecrawl.example/v2/search',
+  firecrawlApiKey: 'test-key',
   endpoint: 'https://bocha.example/search',
   apiKey: 'test-key',
   deepSeekEndpoint: 'https://deepseek.example/search',
@@ -117,6 +136,37 @@ describe('parseBochaResults', () => {
 
   it('rejects a response without data.webPages', () => {
     expect(() => parseBochaResults({})).toThrow(WebSearchError)
+  })
+})
+
+describe('parseFirecrawlResults', () => {
+  it('maps data.web and prefers description over markdown', () => {
+    expect(parseFirecrawlResults({
+      success: true,
+      data: {
+        web: [
+          {
+            title: ' One ',
+            url: 'https://example.com/a#frag',
+            description: ' short description ',
+            markdown: 'long markdown',
+          },
+        ],
+      },
+    })).toEqual([
+      { title: 'One', url: 'https://example.com/a', snippet: 'short description' },
+    ])
+  })
+
+  it('uses the first 500 markdown characters when description is missing', () => {
+    const markdown = ` ${'x'.repeat(600)} `
+    expect(parseFirecrawlResults({
+      data: { web: [{ title: 'Markdown', url: 'https://example.com/m', markdown }] },
+    })[0]?.snippet).toBe('x'.repeat(500))
+  })
+
+  it('rejects a response without data.web', () => {
+    expect(() => parseFirecrawlResults({ success: false })).toThrow(WebSearchError)
   })
 })
 
@@ -173,21 +223,52 @@ describe('parseDuckDuckGoLite', () => {
 })
 
 describe('searchWeb failover', () => {
-  it('uses Bocha when the primary provider succeeds', async () => {
-    const fetchImpl = createFetch([
-      { match: 'https://bocha.example', status: 200, body: BOCHA_SUCCESS },
-      { match: 'https://ddg.example', status: 200, body: DDG_HTML },
-    ])
+  it('uses Firecrawl first and requests Markdown page bodies', async () => {
+    let requestBody: unknown
+    let authorization: string | null = null
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = requestUrl(input)
+      if (url.startsWith('https://firecrawl.example')) {
+        authorization = new Headers(init?.headers).get('authorization')
+        requestBody = JSON.parse(String(init?.body ?? '{}')) as unknown
+        return new Response(FIRECRAWL_SUCCESS, { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    }
+
     const output = await searchWeb('湛江 天气', { ...BOCHA_OPTIONS, fetch: fetchImpl })
     expect(output.query).toBe('湛江天气')
     expect(output.resultCount).toBe(1)
+    expect(output.results[0]?.url).toBe('https://firecrawl.example/a')
+    expect(authorization).toBe('Bearer test-key')
+    expect(requestBody).toEqual({
+      query: '湛江天气',
+      limit: 5,
+      scrapeOptions: { formats: ['markdown'] },
+    })
+  })
+
+  it('falls back to Bocha after Firecrawl and DeepSeek fail', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const fetchImpl = createFetch([
+      { match: 'https://firecrawl.example', status: 500, body: 'upstream error' },
+      { match: 'https://bocha.example', status: 200, body: BOCHA_SUCCESS },
+    ])
+    const output = await searchWeb('湛江 天气', { ...BOCHA_OPTIONS, fetch: fetchImpl })
     expect(output.results[0]?.url).toBe('https://bocha.example/a')
+    expect(warn).toHaveBeenCalledTimes(2)
+    expect(String(warn.mock.calls[0]?.[0])).toContain('Firecrawl')
+    expect(String(warn.mock.calls[1]?.[0])).toContain('DeepSeek')
   })
 
   it('adds definition hints to slang queries', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
     const bodies: string[] = []
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = requestUrl(input)
+      if (url.startsWith('https://firecrawl.example')) {
+        return new Response('upstream error', { status: 500 })
+      }
       if (url.startsWith('https://bocha.example')) {
         bodies.push(String(init?.body ?? ''))
         return new Response(BOCHA_SUCCESS, { status: 200 })
@@ -214,9 +295,10 @@ describe('searchWeb failover', () => {
     })
   })
 
-  it('falls back to DeepSeek when Bocha returns no results', async () => {
+  it('falls back to DeepSeek when Firecrawl returns no results', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const fetchImpl = createFetch([
+      { match: 'https://firecrawl.example', status: 200, body: FIRECRAWL_EMPTY },
       { match: 'https://bocha.example', status: 200, body: BOCHA_EMPTY },
       { match: 'https://deepseek.example', status: 200, body: DEEPSEEK_SUCCESS },
     ])
@@ -225,12 +307,13 @@ describe('searchWeb failover', () => {
       'https://deepseek.example/a',
     ])
     expect(warn).toHaveBeenCalledTimes(1)
-    expect(String(warn.mock.calls[0]?.[0])).toContain('DeepSeek')
+    expect(String(warn.mock.calls[0]?.[0])).toContain('Firecrawl')
   })
 
   it('returns no results only after every provider returns no matches', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const fetchImpl = createFetch([
+      { match: 'https://firecrawl.example', status: 200, body: FIRECRAWL_EMPTY },
       { match: 'https://bocha.example', status: 200, body: BOCHA_EMPTY },
       { match: 'https://deepseek.example', status: 200, body: DEEPSEEK_EMPTY },
       { match: 'https://anysearch.example', status: 200, body: ANYSEARCH_EMPTY },
@@ -238,12 +321,13 @@ describe('searchWeb failover', () => {
     ])
     const output = await searchWeb('班味 是什么意思', { ...BOCHA_OPTIONS, fetch: fetchImpl })
     expect(output.resultCount).toBe(0)
-    expect(warn).toHaveBeenCalledTimes(3)
+    expect(warn).toHaveBeenCalledTimes(4)
   })
 
   it('falls back to AnySearch when Bocha and DeepSeek fail', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const fetchImpl = createFetch([
+      { match: 'https://firecrawl.example', status: 429, body: 'rate limited' },
       { match: 'https://bocha.example', status: 429, body: 'rate limited' },
       { match: 'https://deepseek.example', status: 429, body: 'rate limited' },
       { match: 'https://anysearch.example', status: 200, body: ANYSEARCH_SUCCESS },
@@ -253,8 +337,9 @@ describe('searchWeb failover', () => {
     expect(output.results.map(result => result.url)).toEqual([
       'https://anysearch.example/a',
     ])
-    expect(warn).toHaveBeenCalledTimes(2)
+    expect(warn).toHaveBeenCalledTimes(3)
     const messages = warn.mock.calls.map(call => String(call[0])).join(' | ')
+    expect(messages).toContain('Firecrawl')
     expect(messages).toContain('DeepSeek')
     expect(messages).toContain('AnySearch')
   })
@@ -262,6 +347,7 @@ describe('searchWeb failover', () => {
   it('falls back to DuckDuckGo Lite when Bocha, DeepSeek, and AnySearch fail', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const fetchImpl = createFetch([
+      { match: 'https://firecrawl.example', status: 403, body: 'quota exceeded' },
       { match: 'https://bocha.example', status: 403, body: 'quota exceeded' },
       { match: 'https://deepseek.example', status: 403, body: 'quota exceeded' },
       { match: 'https://anysearch.example', status: 200, body: ANYSEARCH_FAILURE },
@@ -272,7 +358,7 @@ describe('searchWeb failover', () => {
       'https://example.com/alpha',
       'https://example.org/beta',
     ])
-    expect(warn).toHaveBeenCalledTimes(3)
+    expect(warn).toHaveBeenCalledTimes(4)
   })
 
   it('retries DuckDuckGo Lite after a transport failure', async () => {
@@ -280,6 +366,9 @@ describe('searchWeb failover', () => {
     let duckDuckGoCalls = 0
     const fetchImpl: typeof fetch = async input => {
       const url = requestUrl(input)
+      if (url.startsWith('https://firecrawl.example')) {
+        return new Response('quota exceeded', { status: 403 })
+      }
       if (url.startsWith('https://bocha.example')) {
         return new Response('quota exceeded', { status: 403 })
       }
@@ -306,6 +395,9 @@ describe('searchWeb failover', () => {
     let duckDuckGoCalls = 0
     const fetchImpl: typeof fetch = async input => {
       const url = requestUrl(input)
+      if (url.startsWith('https://firecrawl.example')) {
+        return new Response('quota exceeded', { status: 403 })
+      }
       if (url.startsWith('https://bocha.example')) {
         return new Response('quota exceeded', { status: 403 })
       }
@@ -326,6 +418,7 @@ describe('searchWeb failover', () => {
   it('reports a unified error when every provider fails', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {})
     const fetchImpl = createFetch([
+      { match: 'https://firecrawl.example', status: 403, body: 'quota exceeded' },
       { match: 'https://bocha.example', status: 403, body: 'quota exceeded' },
       { match: 'https://deepseek.example', status: 403, body: 'quota exceeded' },
       { match: 'https://anysearch.example', status: 200, body: ANYSEARCH_FAILURE },

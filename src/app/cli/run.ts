@@ -5,7 +5,7 @@
  * but leaves mode execution to an injected dispatcher.
  */
 
-import { ConfigError, loadConfig } from '../config/load.ts'
+import { ConfigError, loadConfig, resolveConfigPath, resolveDshHome } from '../config/load.ts'
 import type { ConfigWarning, LoadConfigOptions, LoadedConfig } from '../config/load.ts'
 import { CliUsageError, parseArgs } from './args.ts'
 import type { Invocation, ParseResult } from './args.ts'
@@ -84,16 +84,33 @@ export async function runCli(
   const configOptions: LoadConfigOptions = configPath === undefined
     ? { env, onWarning }
     : { env, configPath, onWarning }
+  const hasConnectionOverride = invocation.baseUrl !== undefined
+    && invocation.apiKey !== undefined
+  const loadOptions: LoadConfigOptions = hasConnectionOverride
+    ? { ...configOptions, permissionPolicy: 'warn' }
+    : configOptions
 
   let loadedConfig: LoadedConfig
   try {
-    loadedConfig = await loadConfig(configOptions)
+    loadedConfig = await loadConfig(loadOptions)
   } catch (error: unknown) {
-    if (error instanceof ConfigError) {
+    if (
+      error instanceof ConfigError
+      && error.code === 'CONFIG_NOT_FOUND'
+      && hasConnectionOverride
+    ) {
+      loadedConfig = createOverrideLoadedConfig(
+        invocation.baseUrl,
+        invocation.apiKey,
+        configPath,
+        env,
+      )
+    } else if (error instanceof ConfigError) {
       writeLine(io.stderr, `${CLI_SPEC.name}: ${error.message}`)
       return 1
+    } else {
+      throw error
     }
-    throw error
   }
 
   try {
@@ -133,4 +150,22 @@ function writeLine(writer: CliWriter, text: string): void {
 
 function formatError(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function createOverrideLoadedConfig(
+  baseUrl: string,
+  apiKey: string,
+  configPath: string | undefined,
+  env: Readonly<Record<string, string | undefined>>,
+): LoadedConfig {
+  const dshHome = resolveDshHome(env)
+  return {
+    config: {
+      model: { provider: 'deepseek', name: 'deepseek-flash' },
+      connection: { baseUrl, apiKey },
+    },
+    configPath: resolveConfigPath(configPath, dshHome),
+    dshHome,
+    warnings: Object.freeze([]),
+  }
 }
