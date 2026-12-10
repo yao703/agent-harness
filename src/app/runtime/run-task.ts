@@ -3,12 +3,11 @@
  *
  * The final assistant answer is returned to the prompt mode, which emits the
  * Harness Bench result envelope on stdout. Tool progress and diagnostics go to
- * stderr. Every user, assistant, and tool step is appended to `trace.jsonl` in
- * the working directory. The loop continues until the model stops requesting
- * tools.
+ * stderr. Every user, assistant, and tool step is appended to a unique
+ * `trace-<timestamp>-<prompt-hash>.jsonl` file in the working directory. The
+ * loop continues until the model stops requesting tools.
  */
 
-import { resolve } from 'node:path'
 import type {
   DeepSeekAdapter,
   DeepSeekChatMessage,
@@ -28,7 +27,7 @@ import {
   TOOL_USE_SYSTEM_PROMPT,
   toDeepSeekTools,
 } from './tool-schema.ts'
-import { JsonlTraceWriter } from './trace.ts'
+import { createTracePath, JsonlTraceWriter } from './trace.ts'
 
 /** Inputs for one-shot prompt execution. */
 export interface RunTaskOptions {
@@ -68,7 +67,7 @@ const MAX_TOOL_ROUNDS = 10 // Raised from 6 to accommodate complex news research
 
 /** Run one prompt and return its final answer with the trace location. */
 export async function runTask(options: RunTaskOptions): Promise<RunTaskResult> {
-  const tracePath = resolve(process.cwd(), 'trace.jsonl')
+  const tracePath = createTracePath(process.cwd(), options.invocation.prompt)
   const trace = JsonlTraceWriter.create(tracePath)
   let harness: Harness | undefined
   let succeeded = false

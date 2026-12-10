@@ -9,7 +9,8 @@
  */
 
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { createHash } from 'node:crypto'
+import { dirname, resolve } from 'node:path'
 
 /** Roles accepted by the Harness Bench trace protocol. */
 export type TraceRole = 'user' | 'assistant' | 'system' | 'context' | 'tool'
@@ -46,7 +47,7 @@ export class JsonlTraceWriter {
   /**
    * Create an empty trace file and return a writer for it.
    *
-   * @param path - absolute path to the `trace.jsonl` file.
+   * @param path - absolute path to the JSONL trace file.
    * @returns a writer that appends one protocol-compliant record per call.
    */
   static create(path: string): JsonlTraceWriter {
@@ -77,4 +78,28 @@ export class JsonlTraceWriter {
     appendFileSync(this.path, `${JSON.stringify(record)}\n`, 'utf8')
     this.#seq += 1
   }
+}
+
+/**
+ * Create a unique trace path for one prompt execution.
+ *
+ * The filename combines a millisecond timestamp with a short SHA-256 digest of
+ * the prompt, so repeated evaluator runs never overwrite each other.
+ *
+ * @param directory - directory that should contain the trace file.
+ * @param prompt - prompt text used to derive the stable content hash.
+ * @param now - epoch milliseconds used for the timestamp; injectable for tests.
+ * @returns an absolute path ending in `.jsonl`.
+ */
+export function createTracePath(
+  directory: string,
+  prompt: string,
+  now = Date.now(),
+): string {
+  const timestamp = new Date(now).toISOString().replace(/[-:.]/g, '')
+  const promptHash = createHash('sha256')
+    .update(prompt, 'utf8')
+    .digest('hex')
+    .slice(0, 12)
+  return resolve(directory, `trace-${timestamp}-${promptHash}.jsonl`)
 }

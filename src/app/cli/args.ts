@@ -117,10 +117,11 @@ export function parseArgs(argv: readonly string[]): ParseResult {
       if (state.prompt !== undefined) {
         fail(`Unexpected extra argument: ${token}`, 'prompt')
       }
-      if (token.trim().length === 0) {
+      const prompt = stripOuterDoubleQuotes(token)
+      if (prompt.trim().length === 0) {
         fail('The task prompt must not be empty.', 'prompt')
       }
-      state.prompt = token
+      state.prompt = prompt
       continue
     }
 
@@ -292,6 +293,15 @@ function findShortOption(name: string): OptionSpec | undefined {
 function promptUsageHint(): string {
   const command = CLI_SPEC.commands.find(item => item.id === 'prompt')
   return command?.usage[0] ?? 'dsh prompt <task>'
+}
+
+/** Remove one pair of double quotes wrapping the whole prompt token. */
+function stripOuterDoubleQuotes(token: string): string {
+  const trimmed = token.trim()
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1)
+  }
+  return token
 }
 
 function fail(message: string, helpTarget: CommandId): never {
