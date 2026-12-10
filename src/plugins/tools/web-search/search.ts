@@ -1,7 +1,7 @@
 /**
  * Multi-provider web search client.
  *
- * Bocha is the primary provider. When a request fails (for example on 403
+ * DeepSeek is the primary provider. When a request fails (for example on 403
  * quota, 429 rate limiting, or a network timeout) the client logs a warning
  * and falls back to the next provider. Every provider maps its own response
  * onto the same {@link WebSearchOutput} shape. Missing API keys are treated as
@@ -131,9 +131,10 @@ export async function searchWeb(
     options,
   }
 
+  // 调整路由顺序：DeepSeek 优先，Bocha 其次
   const providers: readonly Provider[] = [
-    { name: 'Bocha', search: () => searchBocha(providerQuery, context) },
     { name: 'DeepSeek', search: () => searchDeepSeek(providerQuery, context) },
+    { name: 'Bocha', search: () => searchBocha(providerQuery, context) },
     { name: 'AnySearch', search: () => searchAnySearch(providerQuery, context) },
     { name: 'DuckDuckGo Lite', search: () => searchDuckDuckGoLite(providerQuery, context) },
   ]
@@ -182,7 +183,43 @@ export async function searchWeb(
   )
 }
 
-/** Primary provider: one authenticated Bocha JSON POST per query. */
+/** Primary provider: DeepSeek tools search JSON API. */
+async function searchDeepSeek(
+  query: string,
+  context: ProviderContext,
+): Promise<WebSearchResult[]> {
+  const endpoint = resolveEndpoint(
+    context.options.deepSeekEndpoint ?? DEEPSEEK_SEARCH_ENDPOINT,
+  )
+  const apiKey = resolveApiKey(
+    context.options.deepSeekApiKey,
+    'DEEPSEEK_API_KEY',
+    'DeepSeek',
+  )
+
+  const payload = await postJson({
+    provider: 'DeepSeek',
+    endpoint,
+    method: 'POST',
+    apiKeyHint: 'DEEPSEEK_API_KEY',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      query,
+      count: context.maxResults,
+    }),
+    fetchImpl: context.fetchImpl,
+    timeoutMs: context.timeoutMs,
+    signal: context.signal,
+  })
+
+  return parseDeepSeekResults(payload, context.maxResults)
+}
+
+/** Second provider: one authenticated Bocha JSON POST per query. */
 async function searchBocha(
   query: string,
   context: ProviderContext,
@@ -221,42 +258,6 @@ async function searchBocha(
     )
   }
   return parseBochaResults(payload as BochaWebSearchResponse, context.maxResults)
-}
-
-/** Second provider: DeepSeek tools search JSON API. */
-async function searchDeepSeek(
-  query: string,
-  context: ProviderContext,
-): Promise<WebSearchResult[]> {
-  const endpoint = resolveEndpoint(
-    context.options.deepSeekEndpoint ?? DEEPSEEK_SEARCH_ENDPOINT,
-  )
-  const apiKey = resolveApiKey(
-    context.options.deepSeekApiKey,
-    'DEEPSEEK_API_KEY',
-    'DeepSeek',
-  )
-
-  const payload = await postJson({
-    provider: 'DeepSeek',
-    endpoint,
-    method: 'POST',
-    apiKeyHint: 'DEEPSEEK_API_KEY',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify({
-      query,
-      count: context.maxResults,
-    }),
-    fetchImpl: context.fetchImpl,
-    timeoutMs: context.timeoutMs,
-    signal: context.signal,
-  })
-
-  return parseDeepSeekResults(payload, context.maxResults)
 }
 
 /** Fallback provider: anonymous AnySearch JSON API. */

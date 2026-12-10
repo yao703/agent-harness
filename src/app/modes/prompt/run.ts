@@ -2,7 +2,9 @@
  * One-shot prompt mode.
  *
  * The first release supports the built-in DeepSeek provider. Configuration
- * loading and CLI error reporting remain owned by `runCli`.
+ * loading and CLI error reporting remain owned by `runCli`. Stdout is reserved
+ * for the Harness Bench result envelope so the evaluator can parse it without
+ * mixing in streamed model text.
  */
 
 import { createDeepSeekAdapter } from '../../../plugins/providers/deepseek/index.ts'
@@ -30,6 +32,12 @@ export async function runPrompt(context: DispatchContext): Promise<number> {
     apiKey: config.connection.apiKey,
   })
 
-  await runTask({ invocation, loadedConfig, adapter, stdout, stderr })
+  const result = await runTask({ invocation, loadedConfig, adapter, stderr })
+  const payload = {
+    answer: result.answer,
+    outputs: [],
+    trace: result.tracePath,
+  }
+  stdout.write(`<hb_result>\n${JSON.stringify(payload, null, 2)}\n</hb_result>\n`)
   return 0
 }

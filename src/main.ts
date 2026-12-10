@@ -1,15 +1,44 @@
 /// <reference types="node" />
 import { runCli } from './app/cli/run.ts'
 import type { Dispatcher } from './app/cli/run.ts'
+import type { Invocation } from './app/cli/args.ts'
+import type { LoadedConfig } from './app/config/load.ts'
 import { runPrompt } from './app/modes/prompt/run.ts'
 import { runTui } from './app/modes/tui/run.ts'
 
 const dispatch: Dispatcher = context => {
+  const loadedConfig = applyConnectionOverride(context.invocation, context.loadedConfig)
+  const modeContext = loadedConfig === context.loadedConfig
+    ? context
+    : { ...context, loadedConfig }
+
   if (context.invocation.mode === 'prompt') {
-    return runPrompt(context)
+    return runPrompt(modeContext)
   }
 
-  return runTui(context)
+  return runTui(modeContext)
+}
+
+function applyConnectionOverride(
+  invocation: Invocation,
+  loadedConfig: LoadedConfig,
+): LoadedConfig {
+  const { baseUrl, apiKey } = invocation
+  if (baseUrl === undefined && apiKey === undefined) return loadedConfig
+  if (baseUrl === undefined || apiKey === undefined) {
+    throw new Error('Options --baseurl and --key must be provided together.')
+  }
+
+  return {
+    ...loadedConfig,
+    config: {
+      model: {
+        provider: 'deepseek',
+        name: loadedConfig.config.model.name,
+      },
+      connection: { baseUrl, apiKey },
+    },
+  }
 }
 
 process.exitCode = await runCli(

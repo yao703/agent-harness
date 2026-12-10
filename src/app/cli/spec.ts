@@ -7,7 +7,7 @@
  */
 
 export type CommandId = 'root' | 'prompt'
-export type OptionId = 'help' | 'config'
+export type OptionId = 'help' | 'config' | 'baseurl' | 'key'
 
 export interface CommandArgumentSpec {
   readonly name: string
@@ -82,6 +82,22 @@ export const CLI_SPEC = {
       valueName: 'path',
       description: 'Path to config.json.',
       defaultValue: '<DSH_HOME>/config.json',
+    },
+    {
+      id: 'baseurl',
+      long: '--baseurl',
+      short: null,
+      valueName: 'url',
+      description: 'Override the provider base URL for this run.',
+      defaultValue: null,
+    },
+    {
+      id: 'key',
+      long: '--key',
+      short: null,
+      valueName: 'key',
+      description: 'Override the provider API key for this run.',
+      defaultValue: null,
     },
   ],
 } as const satisfies CliSpec

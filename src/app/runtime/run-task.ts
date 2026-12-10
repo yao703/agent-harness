@@ -1,11 +1,14 @@
 /**
  * Execute one prompt through the assembled Harness.
  *
- * Assistant text streams to stdout. Tool progress and diagnostics go to
- * stderr so `dsh prompt "task" > report.md` remains a clean final answer.
- * The loop continues until the model stops requesting tools.
+ * The final assistant answer is returned to the prompt mode, which emits the
+ * Harness Bench result envelope on stdout. Tool progress and diagnostics go to
+ * stderr. Every user, assistant, and tool step is appended to `trace.jsonl` in
+ * the working directory. The loop continues until the model stops requesting
+ * tools.
  */
 
+import { resolve } from 'node:path'
 import type {
   DeepSeekAdapter,
   DeepSeekChatMessage,
@@ -26,14 +29,22 @@ import {
   TOOL_USE_SYSTEM_PROMPT,
   toDeepSeekTools,
 } from './tool-schema.ts'
+import { JsonlTraceWriter } from './trace.ts'
 
 /** Inputs for one-shot prompt execution. */
 export interface RunTaskOptions {
   readonly invocation: PromptInvocation
   readonly loadedConfig: LoadedConfig
   readonly adapter: DeepSeekAdapter
-  readonly stdout: CliWriter
   readonly stderr: CliWriter
+}
+
+/** Result of one prompt run. */
+export interface RunTaskResult {
+  /** Final assistant answer without any transport envelope. */
+  readonly answer: string
+  /** Absolute path to the JSONL trace written for this run. */
+  readonly tracePath: string
 }
 
 interface ToolCallAccumulator {
@@ -52,21 +63,24 @@ export interface RunPromptLoopOptions {
   readonly adapter: DeepSeekAdapter
   readonly tools: readonly ToolExecutor[]
   readonly prompt: string
-  readonly stdout: CliWriter
   readonly stderr: CliWriter
+  readonly trace: JsonlTraceWriter
 }
 
-const MAX_TOOL_ROUNDS = 6
+const MAX_TOOL_ROUNDS = 10 // Raised from 6 to accommodate complex news research.
 
-/** Run one prompt and stream assistant text to stdout. */
-export async function runTask(options: RunTaskOptions): Promise<void> {
+/** Run one prompt and return its final answer with the trace location. */
+export async function runTask(options: RunTaskOptions): Promise<RunTaskResult> {
+  const tracePath = resolve(process.cwd(), 'trace.jsonl')
+  const trace = JsonlTraceWriter.create(tracePath)
   let harness: Harness | undefined
   let succeeded = false
 
   try {
     harness = await createHarness({ loadedConfig: options.loadedConfig })
-    await streamPrompt(options, harness)
+    const answer = await streamPrompt(options, harness, trace)
     succeeded = true
+    return { answer, tracePath }
   } finally {
     if (harness !== undefined) {
       try {
@@ -78,38 +92,54 @@ export async function runTask(options: RunTaskOptions): Promise<void> {
   }
 }
 
-async function streamPrompt(options: RunTaskOptions, harness: Harness): Promise<void> {
-  await runPromptLoop({
+async function streamPrompt(
+  options: RunTaskOptions,
+  harness: Harness,
+  trace: JsonlTraceWriter,
+): Promise<string> {
+  return runPromptLoop({
     adapter: options.adapter,
     tools: harness.tools,
     prompt: options.invocation.prompt,
-    stdout: options.stdout,
     stderr: options.stderr,
+    trace,
   })
 }
 
 /** Run the model/tool loop until the model returns a final answer. */
-export async function runPromptLoop(options: RunPromptLoopOptions): Promise<void> {
+export async function runPromptLoop(options: RunPromptLoopOptions): Promise<string> {
   const tools = toDeepSeekTools(options.tools)
   const working: DeepSeekChatMessage[] = [
     ...(tools.length === 0 ? [] : [{ role: 'system' as const, content: TOOL_USE_SYSTEM_PROMPT }]),
     { role: 'user', content: options.prompt },
   ]
-  let wroteText = false
-  let endedWithNewline = true
+  const turn = 1
+  let finalAnswer = ''
   let rounds = 0
+
+  options.trace.append({
+    turn,
+    time: Date.now(),
+    role: 'user',
+    content: options.prompt,
+  })
 
   while (true) {
     if (rounds >= MAX_TOOL_ROUNDS) {
-      options.stderr.write('[已达到工具调用轮数上限]\n')
+      options.stderr.write(
+        `[已达到 ${MAX_TOOL_ROUNDS} 轮工具调用上限，本次先停止继续检索；请缩小问题范围或指定要查看的页面后重试。]\n`,
+      )
       break
     }
     rounds += 1
 
-    const round = await streamRound(options.adapter, working, tools, text => {
-      wroteText = true
-      endedWithNewline = text.endsWith('\n')
-      options.stdout.write(text)
+    const round = await streamRound(options.adapter, working, tools)
+    finalAnswer = round.text
+    options.trace.append({
+      turn,
+      time: Date.now(),
+      role: 'assistant',
+      content: round.text,
     })
 
     if (round.toolCalls.length === 0) break
@@ -121,28 +151,33 @@ export async function runPromptLoop(options: RunPromptLoopOptions): Promise<void
     })
 
     for (const call of round.toolCalls) {
+      const startedAt = Date.now()
       const result = await executeToolCall(options.tools, call, options.stderr)
+      const endedAt = Date.now()
+      options.trace.append({
+        turn,
+        time: startedAt,
+        endTime: endedAt,
+        role: 'tool',
+        name: call.function.name,
+        arguments: traceToolArguments(call.function.arguments),
+        result: traceToolResult(result.content),
+      })
       working.push({
         role: 'tool',
         content: result.content,
         toolCallId: call.id,
       })
     }
-
-    if (round.text.length > 0 && !endedWithNewline) {
-      options.stdout.write('\n')
-      endedWithNewline = true
-    }
   }
 
-  if (wroteText && !endedWithNewline) options.stdout.write('\n')
+  return finalAnswer
 }
 
 async function streamRound(
   adapter: DeepSeekAdapter,
   messages: readonly DeepSeekChatMessage[],
   tools: readonly DeepSeekToolDefinition[],
-  onText: (text: string) => void,
 ): Promise<CompletionRound> {
   const pending = new Map<number, ToolCallAccumulator>()
   let text = ''
@@ -169,11 +204,30 @@ async function streamRound(
       const delta = choice.delta.content
       if (delta === undefined || delta.length === 0) continue
       text += delta
-      onText(delta)
     }
   }
 
   return { text, toolCalls: finalizeToolCalls(pending) }
+}
+
+function traceToolArguments(raw: string): unknown {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return {}
+
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    return isRecord(parsed) ? parsed : { value: parsed }
+  } catch {
+    return { raw }
+  }
+}
+
+function traceToolResult(content: string): unknown {
+  try {
+    return JSON.parse(content) as unknown
+  } catch {
+    return content
+  }
 }
 
 async function executeToolCall(

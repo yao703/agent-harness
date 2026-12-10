@@ -9,14 +9,22 @@
 import { CLI_SPEC } from './spec.ts'
 import type { CommandId, CommandSpec, OptionSpec } from './spec.ts'
 
+/** Per-run provider connection overrides supplied on the command line. */
+export interface ConnectionOverride {
+  /** Base URL that replaces the configured provider endpoint. */
+  readonly baseUrl?: string
+  /** API key that replaces the configured provider credential. */
+  readonly apiKey?: string
+}
+
 /** Interactive terminal mode. */
-export interface TuiInvocation {
+export interface TuiInvocation extends ConnectionOverride {
   readonly mode: 'tui'
   readonly configPath?: string
 }
 
 /** One-shot prompt mode. */
-export interface PromptInvocation {
+export interface PromptInvocation extends ConnectionOverride {
   readonly mode: 'prompt'
   readonly prompt: string
   readonly configPath?: string
@@ -61,6 +69,8 @@ export function parseArgs(argv: readonly string[]): ParseResult {
     command: 'root',
     commandResolved: false,
     configPath: undefined,
+    baseUrl: undefined,
+    apiKey: undefined,
     prompt: undefined,
     optionsEnded: false,
   }
@@ -118,6 +128,7 @@ export function parseArgs(argv: readonly string[]): ParseResult {
   }
 
   const configPath = state.configPath
+  const connection = connectionFields(state)
 
   if (state.command === 'prompt') {
     const prompt = state.prompt
@@ -125,26 +136,29 @@ export function parseArgs(argv: readonly string[]): ParseResult {
       fail('Missing required argument: <task>', 'prompt')
     }
 
-    return {
-      kind: 'invocation',
-      invocation: configPath === undefined
-        ? { mode: 'prompt', prompt }
-        : { mode: 'prompt', prompt, configPath },
+    const invocation: PromptInvocation = {
+      mode: 'prompt',
+      prompt,
+      ...(configPath === undefined ? {} : { configPath }),
+      ...connection,
     }
+    return { kind: 'invocation', invocation }
   }
 
-  return {
-    kind: 'invocation',
-    invocation: configPath === undefined
-      ? { mode: 'tui' }
-      : { mode: 'tui', configPath },
+  const invocation: TuiInvocation = {
+    mode: 'tui',
+    ...(configPath === undefined ? {} : { configPath }),
+    ...connection,
   }
+  return { kind: 'invocation', invocation }
 }
 
 interface ParseState {
   command: CommandId
   commandResolved: boolean
   configPath: string | undefined
+  baseUrl: string | undefined
+  apiKey: string | undefined
   prompt: string | undefined
   optionsEnded: boolean
 }
@@ -225,20 +239,42 @@ function applyOption(state: ParseState, parsed: ParsedOption): HelpRequest | und
     return { kind: 'help', target: state.command }
   }
 
-  if (parsed.option.id !== 'config') {
-    fail(`Option ${parsed.option.long} is not implemented.`, state.command)
-  }
-
   if (parsed.value === null) {
     fail(`Option ${parsed.option.long} requires a value.`, state.command)
   }
 
-  if (state.configPath !== undefined) {
-    fail(`Option ${parsed.option.long} may only be specified once.`, state.command)
+  if (parsed.option.id === 'config') {
+    if (state.configPath !== undefined) {
+      fail(`Option ${parsed.option.long} may only be specified once.`, state.command)
+    }
+    state.configPath = parsed.value
+    return undefined
   }
 
-  state.configPath = parsed.value
-  return undefined
+  if (parsed.option.id === 'baseurl') {
+    if (state.baseUrl !== undefined) {
+      fail(`Option ${parsed.option.long} may only be specified once.`, state.command)
+    }
+    state.baseUrl = parsed.value
+    return undefined
+  }
+
+  if (parsed.option.id === 'key') {
+    if (state.apiKey !== undefined) {
+      fail(`Option ${parsed.option.long} may only be specified once.`, state.command)
+    }
+    state.apiKey = parsed.value
+    return undefined
+  }
+
+  fail(`Option ${parsed.option.long} is not implemented.`, state.command)
+}
+
+function connectionFields(state: ParseState): ConnectionOverride {
+  return {
+    ...(state.baseUrl === undefined ? {} : { baseUrl: state.baseUrl }),
+    ...(state.apiKey === undefined ? {} : { apiKey: state.apiKey }),
+  }
 }
 
 function findCommand(name: string): CommandSpec | undefined {

@@ -74,7 +74,7 @@ interface CompletionRound {
 const SCROLL_STEP = 3
 const PAGE_STEP = 10
 const MAX_INPUT_LENGTH = 16_384
-const MAX_TOOL_ROUNDS = 6
+const MAX_TOOL_ROUNDS = 10 // Raised from 6 to accommodate complex news research.
 
 /** Interactive chat controller. */
 export class TuiApp {
@@ -258,7 +258,10 @@ export class TuiApp {
     try {
       while (!this.#closed && !controller.signal.aborted) {
         if (rounds >= MAX_TOOL_ROUNDS) {
-          this.#addSystem(`Stopped after ${MAX_TOOL_ROUNDS} tool rounds.`)
+          this.#addSystem(
+            `已达到 ${MAX_TOOL_ROUNDS} 轮工具调用上限。为避免继续反复检索，本次先停在这里；`
+            + '你可以缩小问题范围，或直接指定要查看的页面后再试。',
+          )
           break
         }
         rounds += 1
