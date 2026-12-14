@@ -9,6 +9,7 @@
  */
 
 import { load } from 'cheerio'
+import { nativeFetch } from '../../providers/deepseek/transport.ts'
 import { httpStatusMessage } from '../web-fetch/fetch.ts'
 import { decodeHtmlEntities } from '../web-fetch/html.ts'
 import type { ImageSearchOutput, ImageSearchResult } from './types.ts'
@@ -49,7 +50,7 @@ export class ImageSearchError extends Error {
 
 /** Configuration and test seams for {@link searchImages}. */
 export interface ImageSearchOptions {
-  /** Fetch implementation; production uses the global fetch. */
+  /** Fetch-compatible test seam; production uses the native HTTPS transport. */
   readonly fetch?: typeof fetch
   /** Bing image-search endpoint; defaults to the public Bing page. */
   readonly endpoint?: string
@@ -286,11 +287,7 @@ function resolveTimeout(value: number | undefined): number {
 }
 
 function resolveFetch(fetchImpl: typeof fetch | undefined): typeof fetch {
-  if (fetchImpl !== undefined) return fetchImpl
-  if (typeof globalThis.fetch !== 'function') {
-    throw new ImageSearchError('TRANSPORT_ERROR', '图片搜索需要可用的 fetch 实现。')
-  }
-  return globalThis.fetch.bind(globalThis)
+  return fetchImpl ?? nativeFetch
 }
 
 function classifyRequestFailure(

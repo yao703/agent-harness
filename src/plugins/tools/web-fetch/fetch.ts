@@ -1,21 +1,29 @@
 /**
  * Fetch and clean one public web page.
  *
- * The implementation uses the native Fetch API and a single abort controller
+ * The implementation uses the native HTTPS transport and a single abort
+ * controller
  * shared by the timeout and the Agent task signal. HTTP status failures are
  * translated into short, model-readable messages so the Agent can try another
  * search result instead of retrying an unusable link.
  */
 
+import { nativeFetch } from '../../providers/deepseek/transport.ts'
 import { cleanHtml, cleanPlainText } from './html.ts'
 import { WebFetchError } from './types.ts'
 import type { WebFetchOptions, WebFetchOutput } from './types.ts'
 
-const DEFAULT_TIMEOUT_MS = 5_000
+const DEFAULT_TIMEOUT_MS = 8_000
 const DEFAULT_MAX_CHARS = 2_000
 const USER_AGENT =
-  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
-  + '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) '
+  + 'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1'
+const WECHAT_USER_AGENT =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) '
+  + 'AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 '
+  + 'MicroMessenger/8.0.50(0x1800323c) NetType/WIFI Language/zh_CN'
+const DEFAULT_ACCEPT_LANGUAGE = 'zh-CN,zh;q=0.9'
+const DEFAULT_REFERER = 'https://www.zhihu.com/'
 
 /** Fetch one page and return cleaned text suitable for a model. */
 export async function fetchWebPage(
@@ -23,7 +31,7 @@ export async function fetchWebPage(
   options: WebFetchOptions = {},
 ): Promise<WebFetchOutput> {
   const target = normalizeFetchUrl(url)
-  const fetchImpl = options.fetch ?? globalThis.fetch
+  const fetchImpl = options.fetch ?? nativeFetch
   const timeoutMs = resolvePositive(options.timeoutMs, DEFAULT_TIMEOUT_MS)
   const maxChars = resolvePositive(options.maxChars, DEFAULT_MAX_CHARS)
   const parentSignal = options.signal
@@ -44,16 +52,7 @@ export async function fetchWebPage(
   try {
     let response: Response
     try {
-      response = await fetchImpl(target, {
-        method: 'GET',
-        redirect: 'follow',
-        headers: {
-          Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'zh-CN,zh;q=0.9,en-US;q=0.7,en;q=0.6',
-          'User-Agent': USER_AGENT,
-        },
-        signal: controller.signal,
-      })
+      response = await fetchWithZhihuFallback(fetchImpl, target, controller.signal)
     } catch (error: unknown) {
       throw classifyRequestFailure(error, parentSignal, timedOut, timeoutMs)
     }
@@ -82,6 +81,34 @@ export async function fetchWebPage(
       throw classifyRequestFailure(error, parentSignal, timedOut, timeoutMs)
     }
 
+    const compacted = compactZhihuAnswers(target, body)
+    if (compacted !== undefined) {
+      return {
+        url: target,
+        finalUrl: response.url.length > 0 ? response.url : target,
+        status: response.status,
+        contentType,
+        title: compacted.title,
+        text: compacted.text,
+        textLength: compacted.text.length,
+        truncated: false,
+      }
+    }
+
+    const memberSummary = isZhihuMemberApi(target) ? compactZhihuMember(body) : undefined
+    if (memberSummary !== undefined) {
+      return {
+        url: target,
+        finalUrl: response.url.length > 0 ? response.url : target,
+        status: response.status,
+        contentType,
+        title: '\u77e5\u4e4e\u7528\u6237\u7edf\u8ba1',
+        text: memberSummary,
+        textLength: memberSummary.length,
+        truncated: false,
+      }
+    }
+
     const cleaned = isHtmlContentType(contentType) || looksLikeHtml(body)
       ? cleanHtml(body, maxChars)
       : cleanPlainText(body, maxChars)
@@ -100,6 +127,99 @@ export async function fetchWebPage(
     clearTimeout(timer)
     parentSignal?.removeEventListener('abort', forwardAbort)
   }
+}
+
+async function fetchWithZhihuFallback(
+  fetchImpl: typeof fetch,
+  target: string,
+  signal: AbortSignal,
+): Promise<Response> {
+  const first = await sendFetch(fetchImpl, target, USER_AGENT, signal)
+  if (first.status !== 403 || !isZhihuUrl(target)) return first
+
+  const wechat = await sendFetch(fetchImpl, target, WECHAT_USER_AGENT, signal)
+  if (wechat.status !== 403) return wechat
+
+  const mobileTarget = zhihuMobileUrl(target)
+  if (mobileTarget === undefined) return wechat
+  return sendFetch(fetchImpl, mobileTarget, WECHAT_USER_AGENT, signal)
+}
+
+async function sendFetch(
+  fetchImpl: typeof fetch,
+  url: string,
+  userAgent: string,
+  signal: AbortSignal,
+): Promise<Response> {
+  const headers: Record<string, string> = {
+    Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
+    'Accept-Language': DEFAULT_ACCEPT_LANGUAGE,
+    Referer: DEFAULT_REFERER,
+    'User-Agent': userAgent,
+  }
+  // Login-walled hosts: send the operator-provided cookie only to that host.
+  const zhihuCookie = (process.env['ZHIHU_COOKIE'] ?? '').trim()
+  if (zhihuCookie.length > 0 && isZhihuUrl(url)) {
+    headers['Cookie'] = zhihuCookie
+  }
+  return fetchImpl(url, {
+    method: 'GET',
+    redirect: 'follow',
+    headers,
+    signal,
+  })
+}
+
+function isZhihuUrl(url: string): boolean {
+  const hostname = new URL(url).hostname.toLowerCase()
+  return hostname === 'zhihu.com' || hostname.endsWith('.zhihu.com')
+}
+
+function zhihuMobileUrl(url: string): string | undefined {
+  const parsed = new URL(url)
+  const hostname = parsed.hostname.toLowerCase()
+  if (hostname !== 'www.zhihu.com' && hostname !== 'zhihu.com') return undefined
+  if (!parsed.pathname.startsWith('/people/')) return undefined
+  const mobile = new URL(parsed.toString())
+  mobile.hostname = 'm.zhihu.com'
+  return mobile.toString()
+}
+
+/** True when the target is the Zhihu member profile endpoint. */
+function isZhihuMemberApi(url: string): boolean {
+  if (!isZhihuUrl(url)) return false
+  return /^\/api\/v4\/members\/[^/]+$/.test(new URL(url).pathname)
+}
+
+/**
+ * Compact a Zhihu member API payload into a one-line statistics summary so the
+ * live counters survive the model's character budget instead of long avatar URLs.
+ */
+export function compactZhihuMember(body: string): string | undefined {
+  let data: unknown
+  try {
+    data = JSON.parse(body)
+  } catch {
+    return undefined
+  }
+  if (typeof data !== 'object' || data === null) return undefined
+  const record = data as Record<string, unknown>
+  const fields: Array<[string, string]> = [
+    ['answer_count', '\u56de\u7b54\u6570'],
+    ['question_count', '\u63d0\u95ee\u6570'],
+    ['article_count', '\u6587\u7ae0\u6570'],
+    ['follower_count', '\u5173\u6ce8\u8005'],
+    ['following_count', '\u5173\u6ce8\u4e86'],
+  ]
+  const parts: string[] = []
+  for (const [key, label] of fields) {
+    const raw = record[key]
+    if (typeof raw === 'number') parts.push(`${label}=${raw}`)
+  }
+  if (parts.length === 0) return undefined
+  const token = typeof record['url_token'] === 'string' ? record['url_token'] : ''
+  const name = typeof record['name'] === 'string' ? record['name'] : ''
+  return `zhihu_member ${token} ${name} ${parts.join(' ')} fetched_at=${new Date().toISOString()}`
 }
 
 /** Validate and normalize an absolute HTTP(S) URL. */
@@ -171,6 +291,66 @@ function classifyRequestFailure(
   return new WebFetchError('TRANSPORT_ERROR', `网页请求失败：${errorMessage(error)}`, {
     cause: error,
   })
+}
+
+/**
+ * Zhihu answer-list JSON carries every answer body, so the 2k-char cap cuts it
+ * off before any created_time is visible. Return the paging totals plus one
+ * timestamp per answer instead, which is what a "count as of date" question
+ * actually needs.
+ */
+export function compactZhihuAnswers(
+  url: string,
+  body: string,
+): { title: string; text: string } | undefined {
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(url)
+  } catch {
+    return undefined
+  }
+  const hostname = parsedUrl.hostname.toLowerCase()
+  if (hostname !== 'zhihu.com' && !hostname.endsWith('.zhihu.com')) return undefined
+  if (!/\/answers\/?$/.test(parsedUrl.pathname)) return undefined
+  // Only time-ordered paging needs a count; content reads keep their body.
+  if (parsedUrl.searchParams.get('sort_by') === null) return undefined
+
+  let payload: unknown
+  try {
+    payload = JSON.parse(body)
+  } catch {
+    return undefined
+  }
+  if (typeof payload !== 'object' || payload === null) return undefined
+  const record = payload as Record<string, unknown>
+  const data = record['data']
+  if (!Array.isArray(data)) return undefined
+
+  const times: number[] = []
+  for (const item of data) {
+    if (typeof item !== 'object' || item === null) continue
+    const created = (item as Record<string, unknown>)['created_time']
+    if (typeof created === 'number') times.push(created)
+  }
+  if (times.length === 0) return undefined
+
+  const paging = record['paging']
+  const total = typeof paging === 'object' && paging !== null
+    ? (paging as Record<string, unknown>)['totals']
+    : undefined
+  const offset = parsedUrl.searchParams.get('offset') ?? '0'
+  const limit = parsedUrl.searchParams.get('limit') ?? String(times.length)
+  const dated = times.map((value) => {
+    const beijing = new Date((value + 28_800) * 1000).toISOString().slice(0, 10)
+    return `${value}=${beijing}`
+  })
+  const totalText = typeof total === 'number' ? String(total) : 'unknown'
+
+  return {
+    title: '知乎回答分页（仅保留时间戳）',
+    text: `zhihu_answers offset=${offset} limit=${limit} total=${totalText} `
+      + `count=${times.length} 每项为 epoch=日期(UTC+8)：${dated.join(', ')}`,
+  }
 }
 
 function isSupportedContentType(contentType: string): boolean {

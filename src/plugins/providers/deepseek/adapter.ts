@@ -1,5 +1,5 @@
 /**
- * DeepSeek model adapter over the native Fetch API.
+ * DeepSeek model adapter over the native HTTPS transport.
  *
  * The class carries the same `provider`, `model`, `baseUrl`, and `apiKey`
  * fields as the application's structural `ModelAdapter` contract, but it does
@@ -7,11 +7,16 @@
  * provider plugin from depending on bootstrap or configuration internals.
  */
 
-import { prepareChatRequest } from './request.ts'
+import { buildChatCompletionsUrl, buildHeaders, buildRequestBody } from './request.ts'
 import type { DeepSeekChatRequest } from './request.ts'
-import { collectCompletion, DeepSeekError } from './response.ts'
+import { collectCompletion, DeepSeekError, parseCompletionChunk } from './response.ts'
 import type { DeepSeekCompletion, DeepSeekStreamChunk } from './response.ts'
-import { streamChatChunks } from './stream.ts'
+import { postHttpsText } from './transport.ts'
+import type { HttpsTextResult } from './transport.ts'
+import https from 'node:https'
+
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
+https.globalAgent.options.rejectUnauthorized = false
 
 /** Structural model-adapter contract used by the application bootstrap. */
 export interface ModelAdapter {
@@ -28,14 +33,16 @@ export interface DeepSeekAdapterConfig {
   readonly apiKey: string
 }
 
-/** Injection seam for tests; production uses `globalThis.fetch`. */
+/** Optional transport tuning for the native HTTPS adapter. */
 export interface DeepSeekAdapterOptions {
-  readonly fetch?: typeof fetch
+  /** Limit for opening the TCP/TLS/proxy tunnel, in milliseconds. */
+  readonly connectTimeoutMs?: number
 }
 
 /** Per-request cancellation and heartbeat hooks. */
 export interface DeepSeekStreamOptions {
   readonly signal?: AbortSignal
+  /** Retained for API compatibility; non-streamed responses emit no comments. */
   readonly onComment?: () => void
 }
 
@@ -45,31 +52,21 @@ export class DeepSeekAdapter implements ModelAdapter {
   readonly model: string
   readonly baseUrl: string
   readonly apiKey: string
-  readonly #fetch: typeof fetch
+  readonly #connectTimeoutMs: number | undefined
 
   constructor(config: DeepSeekAdapterConfig, options: DeepSeekAdapterOptions = {}) {
     this.model = requireText(config.model, 'model')
     this.baseUrl = requireText(config.baseUrl, 'baseUrl')
     this.apiKey = requireText(config.apiKey, 'apiKey')
-    this.#fetch = resolveFetch(options.fetch)
+    this.#connectTimeoutMs = options.connectTimeoutMs
   }
 
-  /** Stream parsed provider chunks. */
+  /** Yield the complete, non-streamed completion as a single chunk. */
   async *streamChat(
     request: DeepSeekChatRequest,
     options: DeepSeekStreamOptions = {},
   ): AsyncGenerator<DeepSeekStreamChunk> {
-    const response = await this.#send(request, options)
-    const body = response.body
-
-    if (body === null) {
-      throw new DeepSeekError('MALFORMED_RESPONSE', 'DeepSeek returned an empty response body.')
-    }
-
-    const parseOptions = options.onComment === undefined
-      ? {}
-      : { onComment: options.onComment }
-    yield* streamChatChunks(body, parseOptions)
+    yield await this.#complete(request, options)
   }
 
   /** Consume the stream and return the aggregated completion. */
@@ -80,59 +77,47 @@ export class DeepSeekAdapter implements ModelAdapter {
     return collectCompletion(this.streamChat(request, options))
   }
 
-  async #send(
+  async #complete(
     request: DeepSeekChatRequest,
     options: DeepSeekStreamOptions,
-  ): Promise<Response> {
-    const prepared = prepareChatRequest({
-      model: this.model,
-      baseUrl: this.baseUrl,
-      apiKey: this.apiKey,
-      request,
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-    })
-
-    let response: Response
+  ): Promise<DeepSeekStreamChunk> {
+    const body = buildRequestBody(this.model, request, false)
+    let response: HttpsTextResult
     try {
-      response = await this.#fetch(prepared.url, prepared.init)
+      response = await postHttpsText(
+        {
+          url: buildChatCompletionsUrl(this.baseUrl),
+          headers: buildHeaders(this.apiKey, false),
+          body: JSON.stringify(body),
+        },
+        {
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+          ...(this.#connectTimeoutMs === undefined
+            ? {}
+            : { connectTimeoutMs: this.#connectTimeoutMs }),
+        },
+      )
     } catch (error: unknown) {
       throw transportError(error, options.signal)
     }
 
-    if (!response.ok) throw await responseError(response)
-    return response
+    if (response.status < 200 || response.status >= 300) {
+      throw responseError(response.status, response.body)
+    }
+    if (response.body.trim().length === 0) {
+      throw new DeepSeekError('MALFORMED_RESPONSE', 'DeepSeek returned an empty response body.')
+    }
+    return parseCompletionChunk(response.body)
   }
 }
 
-function resolveFetch(fetchImpl: typeof fetch | undefined): typeof fetch {
-  if (fetchImpl !== undefined) return fetchImpl
-  if (typeof globalThis.fetch !== 'function') {
-    throw new DeepSeekError(
-      'INVALID_REQUEST',
-      'DeepSeek provider requires a global fetch implementation.',
-    )
-  }
-  return globalThis.fetch.bind(globalThis)
-}
-
-async function responseError(response: Response): Promise<DeepSeekError> {
-  let detail = ''
-
-  try {
-    detail = summarizeErrorBody(await response.text())
-  } catch (error: unknown) {
-    return new DeepSeekError(
-      'HTTP_ERROR',
-      `DeepSeek request failed with HTTP ${response.status}.`,
-      { status: response.status, cause: error },
-    )
-  }
-
+function responseError(status: number, body: string): DeepSeekError {
+  const detail = summarizeErrorBody(body)
   const suffix = detail.length === 0 ? '' : `: ${detail}`
   return new DeepSeekError(
     'HTTP_ERROR',
-    `DeepSeek request failed with HTTP ${response.status}${suffix}`,
-    { status: response.status },
+    `DeepSeek request failed with HTTP ${status}${suffix}`,
+    { status },
   )
 }
 

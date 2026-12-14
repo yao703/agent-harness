@@ -7,7 +7,7 @@
  * model.
  */
 
-import { searchWeb } from './search.ts'
+import { searchWeb, WebSearchError } from './search.ts'
 import type { WebSearchOptions } from './search.ts'
 import type { WebSearchOutput } from './types.ts'
 
@@ -59,11 +59,17 @@ export function createWebSearchTool(options: WebSearchOptions = {}): WebSearchTo
     parameters: WEB_SEARCH_PARAMETERS,
     async execute(input: unknown, context: WebSearchToolContext): Promise<WebSearchToolResult> {
       const query = readQuery(input)
-      const output = await searchWeb(query, {
-        ...options,
-        ...(context.signal === undefined ? {} : { signal: context.signal }),
-      })
-      return { content: formatSearchResults(output) }
+      try {
+        const output = await searchWeb(query, {
+          ...options,
+          ...(context.signal === undefined ? {} : { signal: context.signal }),
+        })
+        return { content: formatSearchResults(output) }
+      } catch (error: unknown) {
+        if (error instanceof WebSearchError && error.code === 'ABORTED') throw error
+        const message = error instanceof Error ? error.message : String(error)
+        return { content: `搜索失败：${message}`, isError: true }
+      }
     },
   }
 }

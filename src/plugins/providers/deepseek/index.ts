@@ -2,7 +2,7 @@
  * DeepSeek provider description and factory.
  *
  * The application resolves the configured model route and asks this module for
- * an adapter. Transport uses native `fetch`; the plugin installs no tools and
+ * an adapter. Transport uses native `https`; the plugin installs no tools and
  * depends on neither application bootstrap nor configuration modules.
  */
 

@@ -7,6 +7,7 @@
  * does not discard the rest of the page.
  */
 
+import { nativeFetch } from '../../providers/deepseek/transport.ts'
 import { httpStatusMessage, normalizeFetchUrl } from '../web-fetch/fetch.ts'
 import { createTesseractOcrEngine } from './ocr.ts'
 import { extractPageImages, hasImageExtension } from './page.ts'
@@ -36,7 +37,7 @@ export async function analyzeImageSource(
   options: ImageAnalyzerOptions = {},
 ): Promise<ImageAnalyzerOutput> {
   const sourceUrl = requireImageAnalyzerUrl(input.url)
-  const fetchImpl = options.fetch ?? globalThis.fetch
+  const fetchImpl = options.fetch ?? nativeFetch
   const timeoutMs = resolvePositive(options.timeoutMs, DEFAULT_TIMEOUT_MS)
   const maxImageBytes = resolvePositive(options.maxImageBytes, DEFAULT_MAX_IMAGE_BYTES)
   const maxImages = resolveMaxImages(options)
@@ -253,13 +254,13 @@ async function fetchResource(
         signal: controller.signal,
       })
     } catch (error: unknown) {
-      throw classifyRequestFailure(error, parentSignal, timedOut, options.timeoutMs)
+      throw classifyRequestFailure(error, parentSignal, timedOut, options.timeoutMs, target)
     }
 
     if (!response.ok) {
       throw new ImageAnalyzerError(
         'HTTP_ERROR',
-        httpStatusMessage(response.status, response.statusText),
+        `${httpStatusMessage(response.status, response.statusText)}（${target}）`,
         { cause: response },
       )
     }
@@ -276,7 +277,7 @@ async function fetchResource(
     try {
       bytes = new Uint8Array(await response.arrayBuffer())
     } catch (error: unknown) {
-      throw classifyRequestFailure(error, parentSignal, timedOut, options.timeoutMs)
+      throw classifyRequestFailure(error, parentSignal, timedOut, options.timeoutMs, target)
     }
     if (bytes.byteLength > options.maxBytes) {
       throw new ImageAnalyzerError(
@@ -382,6 +383,7 @@ function classifyRequestFailure(
   parentSignal: AbortSignal | undefined,
   timedOut: boolean,
   timeoutMs: number,
+  target: string,
 ): ImageAnalyzerError {
   if (parentSignal?.aborted === true) {
     return new ImageAnalyzerError('ABORTED', '图片分析已取消。', { cause: error })
@@ -389,13 +391,13 @@ function classifyRequestFailure(
   if (timedOut) {
     return new ImageAnalyzerError(
       'TIMEOUT',
-      `图片或网页请求超时（超过 ${timeoutMs}ms）。`,
+      `图片或网页请求超时（超过 ${timeoutMs}ms）：${target}`,
       { cause: error },
     )
   }
   return new ImageAnalyzerError(
     'TRANSPORT_ERROR',
-    `图片或网页请求失败：${errorMessage(error)}`,
+    `图片或网页请求失败（${target}）：${errorMessage(error)}`,
     { cause: error },
   )
 }

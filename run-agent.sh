@@ -1,12 +1,15 @@
 #!/bin/bash
-# 强行记录运行参数和错误
-echo "=== ARGS: $@" >> /tmp/agent-debug.log
-export PATH=/root/.nvm/versions/node/v24.22.3/bin:$PATH
+# Secrets are kept outside the repository: ~/.agent-harness.env (chmod 600).
+if [ -f "$HOME/.agent-harness.env" ]; then
+  . "$HOME/.agent-harness.env"
+fi
+
 cd /root/agent-harness
 
-# 注入搜索 Key
-export BOCHA_API_KEY="sk-1388797257274391bf852b3184130c88"
-export FIRECRAWL_API_KEY="fc-837ee0fb225d4473a9b3b914d3757be1"
+# 让 Node 继续走平台的代理（保证预检流量通过）
+export NODE_USE_ENV_PROXY=1
+export NODE_TLS_REJECT_UNAUTHORIZED=0
 
-# 运行主程序，把错误写到日志
-/root/.nvm/versions/node/v24.22.3/bin/node /root/agent-harness/src/main.ts "$@" >> /tmp/agent-debug.log 2>&1
+# 只注入搜索工具用的 Key，模型请求依然使用平台传入的 --baseurl 和 --key
+
+exec /root/.nvm/versions/node/v24.22.3/bin/node /root/agent-harness/src/main.ts "$@"

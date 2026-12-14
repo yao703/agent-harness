@@ -34,9 +34,9 @@ export class WebFetchError extends Error {
 
 /** Configuration and test seams for {@link fetchWebPage}. */
 export interface WebFetchOptions {
-  /** Fetch implementation; production uses the global fetch. */
+  /** Fetch-compatible test seam; production uses the native HTTPS transport. */
   readonly fetch?: typeof fetch
-  /** Whole-request timeout in milliseconds; defaults to 5 seconds. */
+  /** Whole-request timeout in milliseconds; defaults to 8 seconds. */
   readonly timeoutMs?: number
   /** Maximum number of cleaned body characters; defaults to 2000. */
   readonly maxChars?: number

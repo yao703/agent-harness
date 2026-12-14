@@ -168,6 +168,34 @@ export function parseStreamChunk(data: string): DeepSeekStreamChunk {
   }
 }
 
+/**
+ * Parse one complete, non-streamed `chat.completion` payload.
+ *
+ * The result uses the stream-chunk representation so callers can consume both
+ * transport modes uniformly: each choice's `message` is exposed as `delta`.
+ */
+export function parseCompletionChunk(data: string): DeepSeekStreamChunk {
+  const record = parseJsonRecord(data)
+  const choicesValue = record.choices
+
+  if (choicesValue !== undefined && choicesValue !== null && !Array.isArray(choicesValue)) {
+    throw malformed('DeepSeek response field choices must be an array or null.')
+  }
+
+  const choices = Array.isArray(choicesValue)
+    ? choicesValue.map((value, index) => parseCompletionChoice(value, index))
+    : []
+
+  return {
+    id: optionalString(record, 'id'),
+    object: optionalString(record, 'object'),
+    created: optionalNumber(record, 'created'),
+    model: optionalString(record, 'model'),
+    choices,
+    usage: parseUsage(record.usage),
+  }
+}
+
 function parseJsonRecord(data: string): Record<string, unknown> {
   let value: unknown
 
@@ -199,6 +227,28 @@ function parseChoice(value: unknown, fallbackIndex: number): DeepSeekChoice {
   const finishReason = parseFinishReason(value.finish_reason)
 
   return { index, delta, finishReason }
+}
+
+function parseCompletionChoice(value: unknown, fallbackIndex: number): DeepSeekChoice {
+  if (!isRecord(value)) {
+    throw malformed('DeepSeek response choice must be an object.')
+  }
+
+  const index = optionalNumber(value, 'index') ?? fallbackIndex
+  const delta = isRecord(value.message) ? parseMessageDelta(value.message) : emptyDelta()
+  const finishReason = parseFinishReason(value.finish_reason)
+
+  return { index, delta, finishReason }
+}
+
+function parseMessageDelta(record: Record<string, unknown>): DeepSeekDelta {
+  const toolCalls = parseToolCallDeltas(record.tool_calls)
+  return {
+    role: optionalString(record, 'role'),
+    content: optionalString(record, 'content'),
+    reasoningContent: optionalString(record, 'reasoning_content'),
+    ...(toolCalls.length === 0 ? {} : { toolCalls }),
+  }
 }
 
 function parseDelta(record: Record<string, unknown>): DeepSeekDelta {

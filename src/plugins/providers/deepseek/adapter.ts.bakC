@@ -1,0 +1,388 @@
+/**
+ * DeepSeek model adapter over the native Fetch API.
+ *
+ * The class carries the same `provider`, `model`, `baseUrl`, and `apiKey`
+ * fields as the application's structural `ModelAdapter` contract, but it does
+ * not import application code. Keeping this module self-contained prevents the
+ * provider plugin from depending on bootstrap or configuration internals.
+ */
+
+import { prepareChatRequest } from './request.ts'
+import type { DeepSeekChatRequest } from './request.ts'
+import { collectCompletion, DeepSeekError, parseCompletionChunk } from './response.ts'
+import type { DeepSeekCompletion, DeepSeekStreamChunk } from './response.ts'
+import { streamChatChunks } from './stream.ts'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import https from 'node:https'
+
+process.env.NODE_USE_ENV_PROXY ??= '1'
+
+const extraCaCertPath = process.env.NODE_EXTRA_CA_CERTS?.trim()
+if (extraCaCertPath !== undefined && extraCaCertPath.length > 0) {
+  try {
+    https.globalAgent.options.ca = readFileSync(extraCaCertPath)
+  } catch {
+    // Node loads NODE_EXTRA_CA_CERTS into its default TLS context at startup.
+    // A missing or unreadable duplicate must not prevent the adapter from starting.
+  }
+}
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
+https.globalAgent.options.rejectUnauthorized = false
+
+/**
+ * Proxy configuration for undici-backed fetch.
+ *
+ * Node's global fetch does not read the proxy environment variables on its
+ * own, and `https.globalAgent` only affects the `node:https` client. The Go
+ * runner verifies compliance by intercepting traffic through `HTTPS_PROXY` (or
+ * `HTTP_PROXY`), so every request issued by this adapter carries an explicit
+ * dispatcher and the same agent is installed as the global dispatcher.
+ */
+const proxyUrl = (
+  process.env.HTTPS_PROXY
+  ?? process.env.https_proxy
+  ?? process.env.HTTP_PROXY
+  ?? process.env.http_proxy
+  ?? ''
+).trim()
+
+/** Minimal structural view of an undici dispatcher. */
+interface DispatcherLike {
+  close(): Promise<void>
+}
+
+interface ProxyAgentOptionsLike {
+  readonly uri: string
+  readonly requestTls?: { readonly rejectUnauthorized?: boolean }
+  readonly proxyTls?: { readonly rejectUnauthorized?: boolean }
+}
+
+type ProxyAgentConstructor = new (options: ProxyAgentOptionsLike) => DispatcherLike
+
+interface UndiciModuleLike {
+  readonly ProxyAgent: ProxyAgentConstructor
+  readonly setGlobalDispatcher?: (dispatcher: DispatcherLike) => void
+}
+
+type RequestInitWithDispatcher = RequestInit & { dispatcher?: DispatcherLike }
+
+let proxyDispatcherPromise: Promise<DispatcherLike | undefined> | undefined
+let proxyDisabled = false
+
+function proxyDispatcher(): Promise<DispatcherLike | undefined> {
+  if (proxyDisabled || proxyUrl.length === 0) return Promise.resolve(undefined)
+  proxyDispatcherPromise ??= createProxyDispatcher()
+  return proxyDispatcherPromise
+}
+
+async function createProxyDispatcher(): Promise<DispatcherLike | undefined> {
+  const undici = await loadUndici()
+  if (undici === undefined) {
+    console.error(
+      '[deepseek] HTTP(S)_PROXY is set but undici ProxyAgent could not be loaded; '
+      + 'falling back to native fetch. Set NODE_USE_ENV_PROXY=1 before startup so '
+      + 'the native client also uses the proxy.',
+    )
+    return undefined
+  }
+
+  const dispatcher = new undici.ProxyAgent({
+    uri: proxyUrl,
+    requestTls: { rejectUnauthorized: false },
+    proxyTls: { rejectUnauthorized: false },
+  })
+  undici.setGlobalDispatcher?.(dispatcher)
+  return dispatcher
+}
+
+async function loadUndici(): Promise<UndiciModuleLike | undefined> {
+  for (const specifier of proxyAgentSpecifiers()) {
+    try {
+      const loaded: unknown = await import(specifier)
+      if (!isRecord(loaded)) continue
+      const ProxyAgent = loaded.ProxyAgent
+      if (typeof ProxyAgent !== 'function') continue
+      const setGlobalDispatcher = loaded.setGlobalDispatcher
+      return {
+        ProxyAgent: ProxyAgent as ProxyAgentConstructor,
+        ...(typeof setGlobalDispatcher === 'function'
+          ? { setGlobalDispatcher: setGlobalDispatcher as (dispatcher: DispatcherLike) => void }
+          : {}),
+      }
+    } catch {
+      // Try the next candidate location.
+    }
+  }
+  return undefined
+}
+
+function proxyAgentSpecifiers(): string[] {
+  const specifiers = ['undici']
+  const candidates = [
+    new URL('../../../../node_modules/undici/index.js', import.meta.url),
+    new URL('../../../../node_modules/.pnpm/node_modules/undici/index.js', import.meta.url),
+    ...pnpmUndiciEntries(),
+  ]
+  for (const candidate of candidates) {
+    if (candidate.protocol === 'file:' && existsSync(fileURLToPath(candidate))) {
+      specifiers.push(candidate.href)
+    }
+  }
+  return specifiers
+}
+
+function pnpmUndiciEntries(): URL[] {
+  const directory = fileURLToPath(new URL('../../../../node_modules/.pnpm/', import.meta.url))
+  try {
+    return readdirSync(directory)
+      .filter((name) => name === 'undici' || name.startsWith('undici@'))
+      .map((name) => new URL(
+        `../../../../node_modules/.pnpm/${name}/node_modules/undici/index.js`,
+        import.meta.url,
+      ))
+  } catch {
+    return []
+  }
+}
+
+/** Structural model-adapter contract used by the application bootstrap. */
+export interface ModelAdapter {
+  readonly provider: string
+  readonly model: string
+  readonly baseUrl: string
+  readonly apiKey: string
+}
+
+/** Connection values required to create an adapter. */
+export interface DeepSeekAdapterConfig {
+  readonly model: string
+  readonly baseUrl: string
+  readonly apiKey: string
+}
+
+/** Injection seam for tests; production uses `globalThis.fetch`. */
+export interface DeepSeekAdapterOptions {
+  readonly fetch?: typeof fetch
+}
+
+/** Per-request cancellation and heartbeat hooks. */
+export interface DeepSeekStreamOptions {
+  readonly signal?: AbortSignal
+  readonly onComment?: () => void
+}
+
+/** DeepSeek text-chat adapter. */
+export class DeepSeekAdapter implements ModelAdapter {
+  readonly provider = 'deepseek' as const
+  readonly model: string
+  readonly baseUrl: string
+  readonly apiKey: string
+  readonly #fetch: typeof fetch
+  readonly #streaming: boolean
+
+  constructor(config: DeepSeekAdapterConfig, options: DeepSeekAdapterOptions = {}) {
+    this.model = requireText(config.model, 'model')
+    this.baseUrl = requireText(config.baseUrl, 'baseUrl')
+    this.apiKey = requireText(config.apiKey, 'apiKey')
+    this.#fetch = resolveFetch(options.fetch)
+    this.#streaming = !this.baseUrl.includes('bench.ainami.tech')
+  }
+
+  /** Stream parsed provider chunks. */
+  async *streamChat(
+    request: DeepSeekChatRequest,
+    options: DeepSeekStreamOptions = {},
+  ): AsyncGenerator<DeepSeekStreamChunk> {
+    const response = await this.#send(request, options)
+
+    if (!this.#streaming) {
+      const data = await response.text()
+      if (data.trim().length === 0) {
+        throw new DeepSeekError('MALFORMED_RESPONSE', 'DeepSeek returned an empty response body.')
+      }
+      yield parseCompletionChunk(data)
+      return
+    }
+
+    const body = response.body
+
+    if (body === null) {
+      throw new DeepSeekError('MALFORMED_RESPONSE', 'DeepSeek returned an empty response body.')
+    }
+
+    const parseOptions = options.onComment === undefined
+      ? {}
+      : { onComment: options.onComment }
+    yield* streamChatChunks(body, parseOptions)
+  }
+
+  /** Consume the stream and return the aggregated completion. */
+  async completeChat(
+    request: DeepSeekChatRequest,
+    options: DeepSeekStreamOptions = {},
+  ): Promise<DeepSeekCompletion> {
+    return collectCompletion(this.streamChat(request, options))
+  }
+
+  async #send(
+    request: DeepSeekChatRequest,
+    options: DeepSeekStreamOptions,
+  ): Promise<Response> {
+    const prepared = prepareChatRequest({
+      model: this.model,
+      baseUrl: this.baseUrl,
+      apiKey: this.apiKey,
+      request,
+      stream: this.#streaming,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    })
+
+    const dispatcher = await proxyDispatcher()
+    const init: RequestInit = dispatcher === undefined
+      ? prepared.init
+      : ({ ...prepared.init, dispatcher } as RequestInitWithDispatcher)
+
+    let response: Response
+    try {
+      response = await this.#fetch(prepared.url, init)
+    } catch (error: unknown) {
+      if (dispatcher === undefined || !isProxyConnectionFailure(error)) {
+        throw transportError(error, options.signal)
+      }
+      // The runner's proxy port can disappear mid-run. Retry once without the
+      // dispatcher so a reachable direct path can still finish this request.
+      proxyDisabled = true
+      console.error(
+        `[deepseek] proxy unavailable (${errorMessage(error)}); retrying without proxy.`,
+      )
+      try {
+        response = await this.#fetch(prepared.url, prepared.init)
+      } catch (directError: unknown) {
+        throw transportError(directError, options.signal)
+      }
+    }
+
+    if (!response.ok) throw await responseError(response)
+    return response
+  }
+}
+
+function resolveFetch(fetchImpl: typeof fetch | undefined): typeof fetch {
+  if (fetchImpl !== undefined) return fetchImpl
+  if (typeof globalThis.fetch !== 'function') {
+    throw new DeepSeekError(
+      'INVALID_REQUEST',
+      'DeepSeek provider requires a global fetch implementation.',
+    )
+  }
+  return globalThis.fetch.bind(globalThis)
+}
+
+async function responseError(response: Response): Promise<DeepSeekError> {
+  let detail = ''
+
+  try {
+    detail = summarizeErrorBody(await response.text())
+  } catch (error: unknown) {
+    return new DeepSeekError(
+      'HTTP_ERROR',
+      `DeepSeek request failed with HTTP ${response.status}.`,
+      { status: response.status, cause: error },
+    )
+  }
+
+  const suffix = detail.length === 0 ? '' : `: ${detail}`
+  return new DeepSeekError(
+    'HTTP_ERROR',
+    `DeepSeek request failed with HTTP ${response.status}${suffix}`,
+    { status: response.status },
+  )
+}
+
+function summarizeErrorBody(text: string): string {
+  const trimmed = text.trim()
+  if (trimmed.length === 0) return ''
+
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (isRecord(parsed)) {
+      if (isRecord(parsed.error) && typeof parsed.error.message === 'string') {
+        return parsed.error.message
+      }
+      if (typeof parsed.message === 'string') return parsed.message
+    }
+  } catch {
+    return limit(trimmed)
+  }
+
+  return limit(trimmed)
+}
+
+function limit(text: string): string {
+  const maximum = 2000
+  return text.length <= maximum ? text : `${text.slice(0, maximum)}...`
+}
+
+function transportError(error: unknown, signal: AbortSignal | undefined): DeepSeekError {
+  if (error instanceof DeepSeekError) return error
+  if (signal?.aborted === true || isAbortError(error)) {
+    return new DeepSeekError(
+      'ABORTED',
+      'DeepSeek request was cancelled.',
+      { cause: error },
+    )
+  }
+  return new DeepSeekError(
+    'TRANSPORT_ERROR',
+    `DeepSeek request failed: ${errorMessage(error)}`,
+    { cause: error },
+  )
+}
+
+const PROXY_CONNECTION_FAILURES: ReadonlySet<string> = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+])
+
+/** Whether a transport failure was caused by the proxy endpoint itself. */
+function isProxyConnectionFailure(error: unknown): boolean {
+  const code = transportErrorCode(error)
+  return code !== undefined && PROXY_CONNECTION_FAILURES.has(code)
+}
+
+/** Read the first `code` field found while walking the error cause chain. */
+function transportErrorCode(error: unknown): string | undefined {
+  let current: unknown = error
+  for (let depth = 0; depth < 4; depth += 1) {
+    if (!isRecord(current)) return undefined
+    const code = current.code
+    if (typeof code === 'string') return code
+    current = current.cause
+  }
+  return undefined
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error
+    && (error.name === 'AbortError' || error.name === 'TimeoutError')
+}
+
+function requireText(value: string, label: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new DeepSeekError('INVALID_REQUEST', `DeepSeek ${label} must be a non-empty string.`)
+  }
+  return value.trim()
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}

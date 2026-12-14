@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createWebSearchTool } from '../index.ts'
 import {
   parseAnySearchResults,
   parseBochaResults,
@@ -295,6 +296,33 @@ describe('searchWeb failover', () => {
     })
   })
 
+  it('appends site:zhihu.com for Zhihu-related queries without duplicates', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const queries: string[] = []
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = requestUrl(input)
+      if (url.startsWith('https://firecrawl.example')) {
+        return new Response('upstream error', { status: 500 })
+      }
+      if (url.startsWith('https://bocha.example')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { query?: unknown }
+        if (typeof body.query === 'string') queries.push(body.query)
+        return new Response(BOCHA_SUCCESS, { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    await searchWeb('知乎 某问题 回答数', { ...BOCHA_OPTIONS, fetch: fetchImpl })
+    await searchWeb('某大V 是谁', { ...BOCHA_OPTIONS, fetch: fetchImpl })
+    await searchWeb('知乎 site:zhihu.com 某问题', { ...BOCHA_OPTIONS, fetch: fetchImpl })
+    await searchWeb('普通查询', { ...BOCHA_OPTIONS, fetch: fetchImpl })
+
+    expect(queries[0]).toContain('site:zhihu.com')
+    expect(queries[1]).toContain('site:zhihu.com')
+    expect(queries[2]?.match(/site:zhihu\.com/gi)).toHaveLength(1)
+    expect(queries[3]).not.toContain('site:zhihu.com')
+  })
+
   it('falls back to DeepSeek when Firecrawl returns no results', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const fetchImpl = createFetch([
@@ -426,6 +454,24 @@ describe('searchWeb failover', () => {
     ])
     await expect(searchWeb('湛江 天气', { ...BOCHA_OPTIONS, fetch: fetchImpl }))
       .rejects.toMatchObject({ code: 'ALL_PROVIDERS_FAILED' })
+  })
+
+  it('returns a retryable error through the tool when every provider fails', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const tool = createWebSearchTool({
+      ...BOCHA_OPTIONS,
+      fetch: createFetch([
+        { match: 'https://firecrawl.example', status: 402, body: 'quota exceeded' },
+        { match: 'https://bocha.example', status: 429, body: 'rate limited' },
+        { match: 'https://deepseek.example', status: 402, body: 'quota exceeded' },
+        { match: 'https://anysearch.example', status: 200, body: ANYSEARCH_FAILURE },
+        { match: 'https://ddg.example', status: 500, body: 'boom' },
+      ]),
+    })
+    const result = await tool.execute({ query: '湛江 天气' }, {})
+    expect(result.isError).toBe(true)
+    expect(result.content).toContain('搜索失败')
+    expect(result.content).not.toContain('基于现有信息无法确定')
   })
 
   it('does not start a search when the signal is already aborted', async () => {

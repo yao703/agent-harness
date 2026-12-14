@@ -1,9 +1,10 @@
 /**
  * DeepSeek chat-completions request construction.
  *
- * The request always asks for an SSE stream and usage in the final chunk. No
- * sampling or thinking option is sent unless the caller provides one, so the
- * provider's server-side defaults remain in effect.
+ * The request asks for an SSE stream unless the caller disables it, and always
+ * includes usage in the final streamed chunk when streaming. No sampling or
+ * thinking option is sent unless the caller provides one, so the provider's
+ * server-side defaults remain in effect.
  */
 
 import { DeepSeekError } from './response.ts'
@@ -78,8 +79,8 @@ export interface DeepSeekChatRequest {
 export interface DeepSeekChatRequestBody {
   readonly model: string
   readonly messages: readonly DeepSeekWireMessage[]
-  readonly stream: true
-  readonly stream_options: { readonly include_usage: true }
+  readonly stream: boolean
+  readonly stream_options: { readonly include_usage: true } | undefined
   readonly temperature: number | undefined
   readonly max_tokens: number | undefined
   readonly top_p: number | undefined
@@ -97,6 +98,8 @@ export interface PrepareChatRequestInput {
   readonly baseUrl: string
   readonly apiKey: string
   readonly request: DeepSeekChatRequest
+  /** Whether to request an SSE stream. Defaults to `true`. */
+  readonly stream?: boolean
   readonly signal?: AbortSignal
 }
 
@@ -140,14 +143,14 @@ export function buildChatCompletionsUrl(baseUrl: string): string {
 }
 
 /** Build request headers without exposing the API key in diagnostics. */
-export function buildHeaders(apiKey: string): Record<string, string> {
+export function buildHeaders(apiKey: string, stream = true): Record<string, string> {
   const key = requireText(apiKey, 'apiKey')
   if (/[\r\n]/.test(key)) {
     throw new DeepSeekError('INVALID_REQUEST', 'DeepSeek API key must not contain line breaks.')
   }
 
   return {
-    Accept: 'text/event-stream',
+    Accept: stream ? 'text/event-stream' : 'application/json',
     'Content-Type': 'application/json',
     Authorization: `Bearer ${key}`,
   }
@@ -157,6 +160,7 @@ export function buildHeaders(apiKey: string): Record<string, string> {
 export function buildRequestBody(
   model: string,
   request: DeepSeekChatRequest,
+  stream = true,
 ): DeepSeekChatRequestBody {
   const normalizedModel = requireText(model, 'model')
 
@@ -169,8 +173,8 @@ export function buildRequestBody(
   return {
     model: normalizedModel,
     messages,
-    stream: true,
-    stream_options: { include_usage: true },
+    stream,
+    stream_options: stream ? { include_usage: true } : undefined,
     temperature: optionalNumber(request.temperature, 'temperature'),
     max_tokens: optionalInteger(request.maxTokens, 'maxTokens'),
     top_p: optionalNumber(request.topP, 'topP'),
@@ -185,13 +189,14 @@ export function buildRequestBody(
 
 /** Build the complete request, including cancellation support. */
 export function prepareChatRequest(input: PrepareChatRequestInput): DeepSeekPreparedRequest {
-  const body = buildRequestBody(input.model, input.request)
+  const stream = input.stream ?? true
+  const body = buildRequestBody(input.model, input.request, stream)
 
   return {
     url: buildChatCompletionsUrl(input.baseUrl),
     init: {
       method: 'POST',
-      headers: buildHeaders(input.apiKey),
+      headers: buildHeaders(input.apiKey, stream),
       body: JSON.stringify(body),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     },

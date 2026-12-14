@@ -10,6 +10,7 @@
  */
 
 import { load } from 'cheerio'
+import { nativeFetch } from '../../providers/deepseek/transport.ts'
 import type {
   AnySearchResponse,
   BochaWebSearchResponse,
@@ -42,7 +43,7 @@ export class WebSearchError extends Error {
 
 /** Configuration and test seams for {@link searchWeb}. */
 export interface WebSearchOptions {
-  /** Fetch implementation; production uses the global fetch. */
+  /** Fetch-compatible test seam; production uses the native HTTPS transport. */
   readonly fetch?: typeof fetch
   /** Firecrawl endpoint; defaults to the Firecrawl v2 search API. */
   readonly firecrawlEndpoint?: string
@@ -85,6 +86,9 @@ const DEFINITION_INTENT_PATTERN = /什么意思|啥意思|含义|定义/
 const GLOSSARY_SOURCE_PATTERN = /知乎|百科/
 const GLOSSARY_EXPLANATION_SUFFIX = ' 解释 出处 知乎 百科'
 const GLOSSARY_DEFINITION_SUFFIX = ' 含义 出处 知乎 百科'
+const ZHIHU_QUERY_PATTERN = /知乎|大V|回答数/i
+const ZHIHU_SITE_HINT = 'site:zhihu.com'
+const ZHIHU_SITE_PATTERN = /(?:^|\s)site:zhihu\.com(?=\s|$)/i
 const USER_AGENT =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
   + '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
@@ -806,6 +810,19 @@ function firstString(
 
 /** Append definition-oriented terms to slang queries before provider calls. */
 function addGlossaryHints(query: string): string {
+  const rewritten = addGlossarySuffix(query)
+  if (!ZHIHU_QUERY_PATTERN.test(query)) return rewritten
+  if (ZHIHU_SITE_PATTERN.test(rewritten)) return rewritten
+
+  const available = MAX_QUERY_LENGTH - ZHIHU_SITE_HINT.length - 1
+  if (available <= 0) return rewritten
+  const base = rewritten.length <= available
+    ? rewritten
+    : rewritten.slice(0, available).trimEnd()
+  return `${base} ${ZHIHU_SITE_HINT}`
+}
+
+function addGlossarySuffix(query: string): string {
   if (!GLOSSARY_INTENT_PATTERN.test(query)) return query
   if (GLOSSARY_SOURCE_PATTERN.test(query)) return query
 
@@ -884,11 +901,7 @@ function resolveTimeout(value: number | undefined): number {
 }
 
 function resolveFetch(fetchImpl: typeof fetch | undefined): typeof fetch {
-  if (fetchImpl !== undefined) return fetchImpl
-  if (typeof globalThis.fetch !== 'function') {
-    throw new WebSearchError('TRANSPORT_ERROR', 'Web search requires a global fetch implementation.')
-  }
-  return globalThis.fetch.bind(globalThis)
+  return fetchImpl ?? nativeFetch
 }
 
 function errorMessage(error: unknown): string {

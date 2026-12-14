@@ -132,7 +132,7 @@ export interface ImageAnalyzerOutput {
 
 /** Configuration and test seams for {@link analyzeImageSource}. */
 export interface ImageAnalyzerOptions {
-  /** Fetch implementation; production uses the global fetch. */
+  /** Fetch-compatible test seam; production uses the native HTTPS transport. */
   readonly fetch?: typeof fetch
   /** OCR implementation; production uses Tesseract.js. */
   readonly ocr?: ImageOcrEngine

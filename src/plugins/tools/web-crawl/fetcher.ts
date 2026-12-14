@@ -7,6 +7,7 @@
  */
 
 import { load } from 'cheerio'
+import { nativeFetch } from '../../providers/deepseek/transport.ts'
 import { httpStatusMessage, normalizeFetchUrl } from '../web-fetch/fetch.ts'
 import { cleanHtml, cleanPlainText } from '../web-fetch/html.ts'
 import { WebCrawlError } from './types.ts'
@@ -16,8 +17,8 @@ const DEFAULT_MAX_CHARS = 8_000
 const MAX_HTML_BYTES = 2_000_000
 const MAX_TITLE_CHARS = 200
 const USER_AGENT =
-  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
-  + '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) '
+  + 'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1'
 
 const NON_PAGE_EXTENSIONS: ReadonlySet<string> = new Set([
   '.7z', '.avi', '.bmp', '.css', '.csv', '.doc', '.docx', '.eot', '.gif',
@@ -47,7 +48,7 @@ export interface FetchedCrawlPage {
 
 /** Inputs for {@link fetchCrawlPage}. */
 export interface FetchCrawlPageOptions {
-  /** Fetch implementation; production uses the global fetch. */
+  /** Fetch-compatible test seam; production uses the native HTTPS transport. */
   readonly fetch?: typeof fetch
   /** Whole-request timeout in milliseconds; defaults to 10 seconds. */
   readonly timeoutMs?: number
@@ -63,7 +64,7 @@ export async function fetchCrawlPage(
   options: FetchCrawlPageOptions = {},
 ): Promise<FetchedCrawlPage> {
   const target = requireCrawlUrl(url)
-  const fetchImpl = options.fetch ?? globalThis.fetch
+  const fetchImpl = options.fetch ?? nativeFetch
   const timeoutMs = resolvePositive(options.timeoutMs, DEFAULT_TIMEOUT_MS)
   const maxChars = resolvePositive(options.maxChars, DEFAULT_MAX_CHARS)
   const parentSignal = options.signal
@@ -89,7 +90,8 @@ export async function fetchCrawlPage(
         redirect: 'follow',
         headers: {
           Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'zh-CN,zh;q=0.9,en-US;q=0.7,en;q=0.6',
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          Referer: 'https://www.baidu.com/',
           'User-Agent': USER_AGENT,
         },
         signal: controller.signal,

@@ -97,7 +97,7 @@ export interface WebCrawlOutput {
 
 /** Configuration and test seams for {@link crawlWebSite}. */
 export interface WebCrawlOptions {
-  /** Fetch implementation; production uses the global fetch. */
+  /** Fetch-compatible test seam; production uses the native HTTPS transport. */
   readonly fetch?: typeof fetch
   /** Structured extraction implementation; required when `extract` is set. */
   readonly extractor?: CrawlExtractor

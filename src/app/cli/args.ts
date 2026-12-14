@@ -2,8 +2,9 @@
  * Hand-written CLI argument parser.
  *
  * Command and option tokens are resolved through `CLI_SPEC`; no option name is
- * hard-coded here. The parser performs no I/O and never exits, so it can be
- * tested directly.
+ * hard-coded here. Everything following the `prompt` command is preserved
+ * verbatim as the task text. The parser performs no I/O and never exits, so it
+ * can be tested directly.
  */
 
 import { CLI_SPEC } from './spec.ts'
@@ -79,6 +80,18 @@ export function parseArgs(argv: readonly string[]): ParseResult {
     const token = argv[index]
     if (token === undefined) continue
 
+    // Everything after `prompt` is task text: never parse it as an option and
+    // never reject extra tokens. Quotes, newlines, spaces and attachment links
+    // stay exactly as the runner passed them.
+    if (state.command === 'prompt') {
+      const prompt = joinPromptTokens(argv, index)
+      if (prompt.trim().length === 0) {
+        fail('The task prompt must not be empty.', 'prompt')
+      }
+      state.prompt = prompt
+      break
+    }
+
     if (!state.optionsEnded && token === '--') {
       state.optionsEnded = true
       continue
@@ -110,18 +123,6 @@ export function parseArgs(argv: readonly string[]): ParseResult {
         )
       }
       state.command = subcommand.id
-      continue
-    }
-
-    if (state.command === 'prompt') {
-      if (state.prompt !== undefined) {
-        fail(`Unexpected extra argument: ${token}`, 'prompt')
-      }
-      const prompt = stripOuterDoubleQuotes(token)
-      if (prompt.trim().length === 0) {
-        fail('The task prompt must not be empty.', 'prompt')
-      }
-      state.prompt = prompt
       continue
     }
 
@@ -295,13 +296,9 @@ function promptUsageHint(): string {
   return command?.usage[0] ?? 'dsh prompt <task>'
 }
 
-/** Remove one pair of double quotes wrapping the whole prompt token. */
-function stripOuterDoubleQuotes(token: string): string {
-  const trimmed = token.trim()
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed.slice(1, -1)
-  }
-  return token
+/** Join every token after `prompt` without altering any token's text. */
+function joinPromptTokens(argv: readonly string[], start: number): string {
+  return argv.slice(start).join(' ')
 }
 
 function fail(message: string, helpTarget: CommandId): never {

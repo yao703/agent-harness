@@ -63,7 +63,8 @@ export interface RunPromptLoopOptions {
   readonly trace: JsonlTraceWriter
 }
 
-const MAX_TOOL_ROUNDS = 10 // Raised from 6 to accommodate complex news research.
+const MAX_TOOL_ROUNDS = 12
+const EMPTY_ANSWER_FALLBACK = '基于现有信息无法确定'
 
 /** Run one prompt and return its final answer with the trace location. */
 export async function runTask(options: RunTaskOptions): Promise<RunTaskResult> {
@@ -122,8 +123,20 @@ export async function runPromptLoop(options: RunPromptLoopOptions): Promise<stri
   while (true) {
     if (rounds >= MAX_TOOL_ROUNDS) {
       console.error(
-        `[已达到 ${MAX_TOOL_ROUNDS} 轮工具调用上限，本次先停止继续检索；请缩小问题范围或指定要查看的页面后重试。]`,
+        `[已达到 ${MAX_TOOL_ROUNDS} 轮工具调用上限，停止继续检索。]`,
       )
+      working.push({
+        role: 'user',
+        content: '[工具调用次数已达上限，不能再调用任何工具。请立即基于上面已获取到的全部信息给出最终答案：直接输出答案本身，不要留空，不要解释检索过程。]',
+      })
+      const finalRound = await streamRound(options.adapter, working, [])
+      finalAnswer = finalRound.text
+      options.trace.append({
+        turn,
+        time: Date.now(),
+        role: 'assistant',
+        content: finalRound.text,
+      })
       break
     }
     rounds += 1
@@ -166,7 +179,8 @@ export async function runPromptLoop(options: RunPromptLoopOptions): Promise<stri
     }
   }
 
-  return finalAnswer
+  const trimmed = finalAnswer.trim()
+  return trimmed.length > 0 ? trimmed : EMPTY_ANSWER_FALLBACK
 }
 
 async function streamRound(

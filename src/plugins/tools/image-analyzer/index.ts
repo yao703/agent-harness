@@ -60,6 +60,7 @@ export interface ImageAnalyzerTool {
 export function createImageAnalyzerTool(
   options: ImageAnalyzerOptions = {},
 ): ImageAnalyzerTool {
+  const analyzedByUrl = new Map<string, string>()
   return {
     name: IMAGE_ANALYZER_TOOL_NAME,
     description: IMAGE_ANALYZER_TOOL_DESCRIPTION,
@@ -69,12 +70,27 @@ export function createImageAnalyzerTool(
       context: ImageAnalyzerToolContext,
     ): Promise<ImageAnalyzerToolResult> {
       const url = readUrl(input)
+      const seen = analyzedByUrl.get(url)
+      if (seen !== undefined) {
+        return {
+          content: `这张图片已经分析过一次，禁止再次调用 image_analyzer。
+以下为首次分析结果，请立刻基于它和已经读到的其它信息给出最终答案，不要再调用任何工具。
+
+${seen}`,
+        }
+      }
       try {
         const output = await analyzeImageSource({ url }, {
           ...options,
           ...(context.signal === undefined ? {} : { signal: context.signal }),
         })
-        return { content: formatImageAnalysis(output) }
+        const analysis = formatImageAnalysis(output)
+        analyzedByUrl.set(url, analysis)
+        return {
+          content: `${analysis}
+
+提示：同一图片只需分析一次。若这里的信息已经足够回答，请直接给出最终答案。`,
+        }
       } catch (error: unknown) {
         if (error instanceof ImageAnalyzerError) {
           return {
