@@ -72,7 +72,7 @@ export const TOOL_USE_SYSTEM_PROMPT =
   + 'web_fetch 返回内容不足或失败时，可以换一个搜索结果 URL 再试。'
   + '抓取知乎等反爬站点返回 403 时，改用该站公开的 API 取实时数据：'
   + '用户统计 `https://www.zhihu.com/api/v4/members/<用户ID>?include=answer_count,follower_count`；'
-  + '列表分页 `/api/v4/members/<用户ID>/answers?limit=20&offset=N&sort_by=created`，可按 created_time 判断是否早于某个日期；'
+  + '问『截止某日共多少』时请求 `/api/v4/members/<用户ID>/answers?sort_by=created&before=YYYY-MM-DD`，工具会直接返回该日期之前的准确条数；不要自己数分页结果，也不要用第三方快照数字。'
   + '第三方数据集、榜单、百科页面上的数字都是历史快照，只能作参考，不能当作当前值直接回答。'
   + '需要阅读多个页面，或需要按字段提取成 JSON 时，使用 web_crawl：'
   + '传入起始 url，并在 extract 中写清楚要提取的字段或信息。'

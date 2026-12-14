@@ -50,6 +50,23 @@ export async function fetchWebPage(
   }, timeoutMs)
 
   try {
+    const asofCutoff = zhihuAsofCutoff(target)
+    if (asofCutoff !== undefined) {
+      const summary = await fetchZhihuAnswerAsof(fetchImpl, target, asofCutoff, controller.signal)
+      if (summary !== undefined) {
+        return {
+          url: target,
+          finalUrl: target,
+          status: 200,
+          contentType: 'application/json',
+          title: '\u77e5\u4e4e\u7edf\u8ba1',
+          text: summary,
+          textLength: summary.length,
+          truncated: false,
+        }
+      }
+    }
+
     let response: Response
     try {
       response = await fetchWithZhihuFallback(fetchImpl, target, controller.signal)
@@ -220,6 +237,87 @@ export function compactZhihuMember(body: string): string | undefined {
   const token = typeof record['url_token'] === 'string' ? record['url_token'] : ''
   const name = typeof record['name'] === 'string' ? record['name'] : ''
   return `zhihu_member ${token} ${name} ${parts.join(' ')} fetched_at=${new Date().toISOString()}`
+}
+
+const ZHIHU_ASOF_PATTERN = /^\/api\/v4\/members\/[^/]+\/answers$/
+
+/** Cutoff (epoch seconds) requested through the `before=YYYY-MM-DD` hint. */
+function zhihuAsofCutoff(url: string): number | undefined {
+  if (!isZhihuUrl(url)) return undefined
+  const parsed = new URL(url)
+  if (!ZHIHU_ASOF_PATTERN.test(parsed.pathname)) return undefined
+  const before = parsed.searchParams.get('before')
+  if (before === null) return undefined
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(before)) return undefined
+  const stamp = Date.parse(`${before}T23:59:59+08:00`)
+  if (Number.isNaN(stamp)) return undefined
+  return Math.floor(stamp / 1000)
+}
+
+/**
+ * Count the items created before a cutoff by walking the created-sorted list.
+ * The arithmetic stays in code so the model only has to read two numbers.
+ */
+async function fetchZhihuAnswerAsof(
+  fetchImpl: typeof fetch,
+  target: string,
+  cutoffEpoch: number,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  const base = new URL(target)
+  base.searchParams.delete('before')
+  base.searchParams.set('limit', '20')
+  base.searchParams.set('sort_by', 'created')
+
+  let total: number | undefined
+  let after = 0
+  let pages = 0
+  let boundary = false
+  const pageCap = 15
+
+  for (let offset = 0; offset < pageCap * 20; offset += 20) {
+    const pageUrl = new URL(base.toString())
+    pageUrl.searchParams.set('offset', String(offset))
+    const response = await sendFetch(fetchImpl, pageUrl.toString(), USER_AGENT, signal)
+    if (!response.ok) break
+    const body = await response.text()
+    pages += 1
+    let payload: unknown
+    try {
+      payload = JSON.parse(body)
+    } catch {
+      break
+    }
+    const record = payload as Record<string, unknown>
+    const paging = record['paging'] as Record<string, unknown> | undefined
+    if (total === undefined && paging !== undefined && typeof paging['totals'] === 'number') {
+      total = paging['totals'] as number
+    }
+    const data = record['data']
+    if (!Array.isArray(data) || data.length === 0) {
+      boundary = true
+      break
+    }
+    let reached = false
+    for (const item of data) {
+      const created = (item as Record<string, unknown>)['created_time']
+      if (typeof created !== 'number') continue
+      if (created > cutoffEpoch) after += 1
+      else {
+        reached = true
+        break
+      }
+    }
+    if (reached || data.length < 20) {
+      boundary = true
+      break
+    }
+  }
+
+  if (total === undefined || !boundary) return undefined
+  const cutoffDate = new Date(cutoffEpoch * 1000)
+  const label = new Date(cutoffDate.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10)
+  return `zhihu_answers_asof total=${total} cutoff=${label}(含当日23:59:59 UTC+8) count_before_cutoff=${total - after} after_cutoff=${after} pages_read=${pages}`
 }
 
 /** Validate and normalize an absolute HTTP(S) URL. */
