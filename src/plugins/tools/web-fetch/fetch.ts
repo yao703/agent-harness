@@ -410,8 +410,10 @@ export function compactZhihuAnswers(
   const hostname = parsedUrl.hostname.toLowerCase()
   if (hostname !== 'zhihu.com' && !hostname.endsWith('.zhihu.com')) return undefined
   if (!/\/answers\/?$/.test(parsedUrl.pathname)) return undefined
-  // Only time-ordered paging needs a count; content reads keep their body.
-  if (parsedUrl.searchParams.get('sort_by') === null) return undefined
+
+  const sortParam = parsedUrl.searchParams.get('sort_by')
+    ?? parsedUrl.searchParams.get('order_by')
+  if (sortParam === null) return undefined
 
   let payload: unknown
   try {
@@ -424,6 +426,54 @@ export function compactZhihuAnswers(
   const data = record['data']
   if (!Array.isArray(data)) return undefined
 
+  const paging = record['paging']
+  const total = typeof paging === 'object' && paging !== null
+    ? (paging as Record<string, unknown>)['totals']
+    : undefined
+  const totalText = typeof total === 'number' ? String(total) : 'unknown'
+  const offset = parsedUrl.searchParams.get('offset') ?? '0'
+  const limit = parsedUrl.searchParams.get('limit') ?? String(data.length)
+
+  const plainText = (value: unknown): string => {
+    if (typeof value !== 'string') return ''
+    return value
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+  }
+
+  const mode = sortParam.toLowerCase()
+  const isVoteMode = mode === 'voteups' || mode === 'voteup' || mode === 'votes'
+
+  if (isVoteMode) {
+    const entries: string[] = []
+    for (const [index, rawItem] of data.entries()) {
+      if (typeof rawItem !== 'object' || rawItem === null) continue
+      const item = rawItem as Record<string, unknown>
+      const question = item['question']
+      const questionTitle = plainText(
+        question !== null && typeof question === 'object'
+          ? (question as Record<string, unknown>)['title']
+          : item['question_title'],
+      )
+      const voteRaw = item['voteup_count'] ?? item['voteups_count']
+      const vote = typeof voteRaw === 'number' && Number.isFinite(voteRaw) ? voteRaw : 0
+      const excerpt = plainText(item['excerpt'] ?? item['content']).slice(0, 80)
+      if (questionTitle.length === 0 && excerpt.length === 0) continue
+      entries.push(
+        `rank=${index + 1} 赞同=${vote} 问题=${questionTitle || '无标题'} 摘要=${excerpt || '无摘要'}`,
+      )
+      if (entries.length >= 10) break
+    }
+    if (entries.length === 0) return undefined
+    return {
+      title: '知乎高赞回答列表',
+      text: `zhihu_answers_highvote offset=${offset} limit=${limit} total=${totalText} `
+        + `shown=${entries.length} 按赞同数降序：${entries.join(' | ')}`,
+    }
+  }
+
   const times: number[] = []
   for (const item of data) {
     if (typeof item !== 'object' || item === null) continue
@@ -432,17 +482,10 @@ export function compactZhihuAnswers(
   }
   if (times.length === 0) return undefined
 
-  const paging = record['paging']
-  const total = typeof paging === 'object' && paging !== null
-    ? (paging as Record<string, unknown>)['totals']
-    : undefined
-  const offset = parsedUrl.searchParams.get('offset') ?? '0'
-  const limit = parsedUrl.searchParams.get('limit') ?? String(times.length)
   const dated = times.map((value) => {
     const beijing = new Date((value + 28_800) * 1000).toISOString().slice(0, 10)
     return `${value}=${beijing}`
   })
-  const totalText = typeof total === 'number' ? String(total) : 'unknown'
 
   return {
     title: '知乎回答分页（仅保留时间戳）',
