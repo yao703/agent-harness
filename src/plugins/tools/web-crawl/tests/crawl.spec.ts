@@ -83,8 +83,8 @@ describe('extractPageLinks', () => {
 })
 
 describe('crawlWebSite', () => {
-  it('fetches only the starting page by default', async () => {
-    const output = await crawlWebSite({ url: 'https://example.com/' }, {
+  it('fetches only the starting page when maxPages is one', async () => {
+    const output = await crawlWebSite({ url: 'https://example.com/', maxPages: 1 }, {
       fetch: createFakeFetch({
         'https://example.com/': { body: HOME },
         'https://example.com/page-a': { body: PAGE_A },
@@ -111,6 +111,36 @@ describe('crawlWebSite', () => {
     expect(output.pages[1]?.text).toContain('Alpha content')
     expect(output.pages[1]?.data).toBeUndefined()
     expect(output.failures).toEqual([])
+  })
+
+  it('queues list pagination links before ordinary navigation links', async () => {
+    const listHome = [
+      '<html><head><title>List</title></head><body>',
+      '<nav><a href="/page-a">Navigation</a></nav>',
+      '<div class="wp_paging">',
+      '<a href="/list2.htm">Next page</a>',
+      '</div>',
+      '</body></html>',
+    ].join('')
+    const pageTwo = '<html><head><title>List 2</title></head><body>Second list page.</body></html>'
+
+    const output = await crawlWebSite(
+      { url: 'https://example.com/list.htm', maxPages: 2 },
+      {
+        fetch: createFakeFetch({
+          'https://example.com/list.htm': { body: listHome },
+          'https://example.com/list2.htm': { body: pageTwo },
+          'https://example.com/page-a': { body: PAGE_A },
+        }),
+        requestDelayMs: 0,
+      },
+    )
+
+    expect(output.pageCount).toBe(2)
+    expect(output.pages.map(page => page.url)).toEqual([
+      'https://example.com/list.htm',
+      'https://example.com/list2.htm',
+    ])
   })
 
   it('extracts structured data once per page', async () => {

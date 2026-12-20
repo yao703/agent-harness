@@ -37,7 +37,7 @@ export const WEB_CRAWL_PARAMETERS = {
       type: 'integer',
       minimum: 1,
       maximum: 10,
-      description: 'Maximum number of pages to fetch. Defaults to 1 (the starting page only).',
+      description: 'Maximum number of pages to fetch. Defaults to 4; use it to follow nearby list or notice-page pagination.',
     },
     same_site: {
       type: 'boolean',

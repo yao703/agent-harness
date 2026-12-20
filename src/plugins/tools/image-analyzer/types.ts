@@ -73,6 +73,8 @@ export interface ImageCandidate {
   readonly title?: string
   /** Nearest `<figcaption>` text, when present. */
   readonly caption?: string
+  /** Nearest surrounding paragraph or heading text, when present. */
+  readonly contextText?: string
   /** Declared width in pixels, when present. */
   readonly width?: number
   /** Declared height in pixels, when present. */
@@ -101,6 +103,8 @@ export interface AnalyzedImage {
   readonly text?: string
   /** OCR confidence from 0 to 100, when available. */
   readonly confidence?: number
+  /** Generic chart/legend context gathered from page context and OCR labels. */
+  readonly chartContext?: string
   /** Per-image failure; other images in the same page still contribute. */
   readonly error?: string
 }

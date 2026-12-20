@@ -8,8 +8,10 @@
 
 import { load } from 'cheerio'
 import { nativeFetch } from '../../providers/deepseek/transport.ts'
+import { describeHostBlock, rememberHostFailure } from '../web-fetch/host-memory.ts'
 import { httpStatusMessage, normalizeFetchUrl } from '../web-fetch/fetch.ts'
 import { cleanHtml, cleanPlainText } from '../web-fetch/html.ts'
+import { describeListingPage } from '../web-fetch/listing.ts'
 import { WebCrawlError } from './types.ts'
 
 const DEFAULT_TIMEOUT_MS = 10_000
@@ -44,6 +46,8 @@ export interface FetchedCrawlPage {
   readonly truncated: boolean
   /** Absolute HTTP(S) links discovered in the page, in DOM order. */
   readonly links: readonly string[]
+  /** Same-site list pagination URLs discovered in the page. */
+  readonly paginationLinks: readonly string[]
 }
 
 /** Inputs for {@link fetchCrawlPage}. */
@@ -65,6 +69,10 @@ export async function fetchCrawlPage(
 ): Promise<FetchedCrawlPage> {
   const target = requireCrawlUrl(url)
   const fetchImpl = options.fetch ?? nativeFetch
+  const blockedHost = describeHostBlock(target)
+  if (blockedHost !== undefined) {
+    throw new WebCrawlError('UNREACHABLE_HOST', blockedHost)
+  }
   const timeoutMs = resolvePositive(options.timeoutMs, DEFAULT_TIMEOUT_MS)
   const maxChars = resolvePositive(options.maxChars, DEFAULT_MAX_CHARS)
   const parentSignal = options.signal
@@ -97,7 +105,17 @@ export async function fetchCrawlPage(
         signal: controller.signal,
       })
     } catch (error: unknown) {
-      throw classifyRequestFailure(error, parentSignal, timedOut, timeoutMs)
+      const failure = classifyRequestFailure(error, parentSignal, timedOut, timeoutMs)
+      if (failure.code === 'TRANSPORT_ERROR') {
+        rememberHostFailure(target, 'transport', errorMessage(error))
+      } else if (failure.code === 'TIMEOUT') {
+        rememberHostFailure(target, 'timeout', `超过 ${timeoutMs}ms 无响应`)
+      }
+      throw failure
+    }
+
+    if (response.status === 502) {
+      rememberHostFailure(target, 'gateway', 'HTTP 502 网关错误')
     }
 
     if (!response.ok) {
@@ -147,15 +165,17 @@ export async function fetchCrawlPage(
     }
 
     const html = cleanHtml(body, maxChars)
+    const listingNote = describeListingPage(finalUrl, body)
     const metadata = readPageMetadata(body, finalUrl)
     return {
       url: target,
       finalUrl,
       title: metadata.title || html.title,
-      text: html.text,
-      textLength: html.textLength,
+      text: listingNote + html.text,
+      textLength: listingNote.length + html.textLength,
       truncated: html.truncated,
       links: metadata.links,
+      paginationLinks: metadata.paginationLinks,
     }
   } finally {
     clearTimeout(timer)
@@ -219,6 +239,27 @@ function resolvePageLink(href: string, base: string): string | undefined {
   return parsed.toString()
 }
 
+function isPaginationLink(
+  href: string,
+  baseUrl: string,
+  anchor: ReturnType<ReturnType<typeof load>>,
+): boolean {
+  const trimmed = href.trim()
+  if (/^(?:javascript|#)/i.test(trimmed)) return false
+  try {
+    const resolved = new URL(trimmed, baseUrl)
+    const base = new URL(baseUrl)
+    if (resolved.origin !== base.origin) return false
+    if (!/\/list\d+\.(?:htm|html|psp)(?:$|[?#])/i.test(resolved.pathname)) return false
+    const container = anchor.closest('.wp_paging, .page_nav, .paging, .pagination, nav')
+    const inPaging = container.length > 0
+      && /paging|pagination|page_nav|pages/i.test(container.attr('class') ?? '')
+    return inPaging || /list\d+\.(?:htm|html|psp)/i.test(trimmed)
+  } catch {
+    return false
+  }
+}
+
 function resolveBaseUrl(pageUrl: string, declaredBase: string | undefined): string {
   if (declaredBase === undefined || declaredBase.trim().length === 0) return pageUrl
   try {
@@ -231,6 +272,7 @@ function resolveBaseUrl(pageUrl: string, declaredBase: string | undefined): stri
 interface PageMetadata {
   readonly title: string
   readonly links: readonly string[]
+  readonly paginationLinks: readonly string[]
 }
 
 function readPageMetadata(html: string, baseUrl: string): PageMetadata {
@@ -239,17 +281,22 @@ function readPageMetadata(html: string, baseUrl: string): PageMetadata {
   const declaredBase = $('base[href]').first().attr('href')
   const base = resolveBaseUrl(baseUrl, declaredBase)
   const links = new Set<string>()
+  const pagination = new Set<string>()
 
   $('a[href]').each((_index, element) => {
-    const href = $(element).attr('href')
+    const anchor = $(element)
+    const href = anchor.attr('href')
     if (href === undefined) return
     const resolved = resolvePageLink(href, base)
-    if (resolved !== undefined) links.add(resolved)
+    if (resolved === undefined) return
+    links.add(resolved)
+    if (isPaginationLink(href, baseUrl, anchor)) pagination.add(resolved)
   })
 
   return {
     title: truncate(title.replace(/\s+/g, ' ').trim(), MAX_TITLE_CHARS),
     links: [...links],
+    paginationLinks: [...pagination],
   }
 }
 

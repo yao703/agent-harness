@@ -809,17 +809,48 @@ function firstString(
 }
 
 /** Append definition-oriented terms to slang queries before provider calls. */
+const TOP_VOTED_ANSWER_PATTERN = /(高赞|最高赞|获赞最高|赞同最高|赞同最多|最多赞同|最高赞同|most voted|top answer|top voted answer|highest voteup|most upvoted|most upvotes|most voted answer)/i
+const TOP_VOTED_ANSWER_SUFFIX = 'top answer most voted answer highest voteup answer list 赞同最高 高赞回答 回答列表'
+
+function addTopVotedAnswerHints(query: string): string {
+  if (!TOP_VOTED_ANSWER_PATTERN.test(query)) return query
+  if (/top answer|most voted|highest voteup|most upvoted|高赞回答|回答列表/i.test(query)) return query
+  const suffixCost = TOP_VOTED_ANSWER_SUFFIX.length + 1
+  const room = MAX_QUERY_LENGTH - suffixCost
+  if (room < 8) return query
+  const trimmed = query.trimEnd()
+  const base = trimmed.length <= room ? trimmed : trimmed.slice(0, room).trimEnd()
+  return `${base} ${TOP_VOTED_ANSWER_SUFFIX}`
+}
+
 function addGlossaryHints(query: string): string {
   const rewritten = addGlossarySuffix(query)
-  if (!ZHIHU_QUERY_PATTERN.test(query)) return rewritten
-  if (ZHIHU_SITE_PATTERN.test(rewritten)) return rewritten
+  const withChartDataHints = addChartDataSourceHints(rewritten)
+  const withTopVotedHints = addTopVotedAnswerHints(withChartDataHints)
+  if (!ZHIHU_QUERY_PATTERN.test(query)) return withTopVotedHints
+  if (ZHIHU_SITE_PATTERN.test(withTopVotedHints)) return withTopVotedHints
 
+  const withSiteHint = `${withTopVotedHints.trimEnd()} ${ZHIHU_SITE_HINT}`
+  if (withSiteHint.length <= MAX_QUERY_LENGTH) return withSiteHint
   const available = MAX_QUERY_LENGTH - ZHIHU_SITE_HINT.length - 1
-  if (available <= 0) return rewritten
-  const base = rewritten.length <= available
-    ? rewritten
-    : rewritten.slice(0, available).trimEnd()
-  return `${base} ${ZHIHU_SITE_HINT}`
+  if (available <= 0) return withTopVotedHints
+  return `${withTopVotedHints.slice(0, available).trimEnd()} ${ZHIHU_SITE_HINT}`
+}
+
+
+const CHART_COMPARISON_PATTERN =
+  /(chart|figure|plot|line\s*chart|curve|折线|曲线|图表|图).*(compare|comparison|higher|lower|above|below|比较|高于|低于)|(compare|comparison|higher|lower|above|below|比较|高于|低于).*(chart|figure|plot|curve|折线|曲线|图表|图)/i
+
+const CHART_DATA_SOURCE_SUFFIX =
+  'source data table csv json logs notebook results metrics series dataset'
+
+function addChartDataSourceHints(query: string): string {
+  if (!CHART_COMPARISON_PATTERN.test(query)) return query
+  if (/source\s+data|table|csv|json|logs|notebook|metrics|series|dataset/i.test(query)) return query
+
+  const available = MAX_QUERY_LENGTH - CHART_DATA_SOURCE_SUFFIX.length - 1
+  if (available <= 0) return query
+  return `${query.slice(0, available).trimEnd()} ${CHART_DATA_SOURCE_SUFFIX}`
 }
 
 function addGlossarySuffix(query: string): string {

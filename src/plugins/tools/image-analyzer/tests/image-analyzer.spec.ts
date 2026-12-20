@@ -65,6 +65,7 @@ describe('extractPageImages', () => {
         url: 'https://example.com/images/chart.png',
         alt: '气温趋势图',
         caption: '未来七天天气趋势',
+        contextText: '未来七天天气趋势',
         width: 800,
         height: 600,
       }],

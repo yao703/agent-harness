@@ -131,10 +131,8 @@ export function formatImageAnalysis(output: ImageAnalyzerOutput): string {
     lines.push('')
     lines.push(`图片 ${index + 1}：${image.url}`)
     if (image.alt !== undefined) lines.push(`图片说明（alt）：${image.alt}`)
-    if (image.caption !== undefined) {
-      lines.push(`页面上下文：${image.caption}`)
-    } else if (image.title !== undefined) {
-      lines.push(`页面上下文：${image.title}`)
+    if (image.chartContext !== undefined) {
+      lines.push(`图表上下文：${image.chartContext}`)
     }
     if (image.width !== undefined && image.height !== undefined) {
       lines.push(`显示尺寸：${image.width}×${image.height}`)

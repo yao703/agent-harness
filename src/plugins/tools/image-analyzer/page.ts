@@ -59,16 +59,19 @@ export function extractPageImages(html: string, baseUrl: string): ExtractedPageI
     seen.add(url)
     const alt = readAttribute(image.attr('alt'))
     const imageTitle = readAttribute(image.attr('title'))
+    const figure = image.closest('figure')
     const caption = readAttribute(
-      image.closest('figure').find('figcaption').first().text(),
+      figure.find('figcaption').first().text(),
       MAX_CAPTION_CHARS,
     )
+    const contextText = readNearestContextText($, image, figure)
 
     images.push({
       url,
       ...(alt === undefined ? {} : { alt }),
       ...(imageTitle === undefined ? {} : { title: imageTitle }),
       ...(caption === undefined ? {} : { caption }),
+      ...(contextText === undefined ? {} : { contextText }),
       ...(width === undefined ? {} : { width }),
       ...(height === undefined ? {} : { height }),
     })
@@ -184,6 +187,25 @@ function isTrackingPixel(
   }
   return /(?:^|[/._-])(?:1x1|spacer|pixel|blank|transparent)\.(?:gif|png)$/i
     .test(pathname)
+}
+
+function readNearestContextText(
+  $: ReturnType<typeof load>,
+  image: ReturnType<ReturnType<typeof load>>,
+  figure: ReturnType<ReturnType<typeof load>>,
+): string | undefined {
+  const candidates = [
+    figure.length > 0 ? figure.first().text() : '',
+    image.parent('p').first().text(),
+    image.parent('div').first().text(),
+    image.prev('h1,h2,h3,h4,h5,h6,p,figcaption').first().text(),
+    image.next('h1,h2,h3,h4,h5,h6,p,figcaption').first().text(),
+  ]
+  for (const raw of candidates) {
+    const text = readAttribute(raw, MAX_CAPTION_CHARS)
+    if (text !== undefined) return text
+  }
+  return undefined
 }
 
 function readDimension(value: string | undefined): number | undefined {

@@ -34,6 +34,7 @@ const BOCHA_SUCCESS = JSON.stringify({
       ],
     },
   },
+
 })
 
 const FIRECRAWL_SUCCESS = JSON.stringify({
@@ -482,5 +483,24 @@ describe('searchWeb failover', () => {
       fetch: createFetch([]),
       signal: controller.signal,
     })).rejects.toMatchObject({ code: 'ABORTED' })
+  })
+  it('adds top-voted answer hints for author highest-voteup queries', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const queries: string[] = []
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { query?: unknown }
+      if (typeof body.query === 'string') queries.push(body.query)
+      return new Response(BOCHA_SUCCESS, { status: 200 })
+    }
+
+    await searchWeb('知乎用户「某人」获赞最高的回答涉及什么领域？', {
+      ...BOCHA_OPTIONS,
+      fetch: fetchImpl,
+    })
+
+    expect(queries.length).toBeGreaterThan(0)
+    const sentQuery = queries[queries.length - 1] ?? ''
+    expect(sentQuery).toContain('top answer')
+    expect(sentQuery).toContain('赞同最高')
   })
 })

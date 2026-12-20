@@ -18,6 +18,7 @@ export type WebFetchErrorCode =
   | 'ABORTED'
   | 'TIMEOUT'
   | 'TRANSPORT_ERROR'
+  | 'UNREACHABLE_HOST'
   | 'HTTP_ERROR'
   | 'UNSUPPORTED_CONTENT'
 

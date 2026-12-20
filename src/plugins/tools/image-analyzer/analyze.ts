@@ -20,10 +20,11 @@ import type {
   ImageCandidate,
   ImageOcrEngine,
 } from './types.ts'
+import { describeChartPng } from './chart.ts'
 
 const DEFAULT_TIMEOUT_MS = 15_000
 const DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024
-const DEFAULT_MAX_IMAGES = 2
+const DEFAULT_MAX_IMAGES = 4
 const ABSOLUTE_MAX_IMAGES = 5
 const MAX_HTML_BYTES = 3_000_000
 const MAX_OCR_TEXT_CHARS = 8_000
@@ -177,12 +178,20 @@ async function analyzeFetchedImage(
       ...(contentType.length === 0 ? {} : { contentType }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     })
+    const chartData = format === 'png'
+      ? describeChartPng(resource.bytes, result.text)
+      : undefined
+    const pageChartContext = summarizeChartContext(candidate, result.text)
+    const chartContext = [chartData, pageChartContext]
+      .filter((item): item is string => item !== undefined)
+      .join('\n') || undefined
     return {
       ...common,
       ...(result.text.length === 0
         ? {}
         : { text: truncate(result.text, MAX_OCR_TEXT_CHARS) }),
       ...(result.confidence === undefined ? {} : { confidence: result.confidence }),
+      ...(chartContext === undefined ? {} : { chartContext }),
     }
   } catch (error: unknown) {
     if (isFatalImageError(error)) throw error
@@ -203,6 +212,39 @@ function candidateDetails(
     ...(candidate.width === undefined ? {} : { width: candidate.width }),
     ...(candidate.height === undefined ? {} : { height: candidate.height }),
   }
+}
+
+
+function summarizeChartContext(
+  candidate: ImageCandidate | undefined,
+  ocrText: string,
+): string | undefined {
+  const parts: string[] = []
+  const pageContext = [...new Set(
+    [candidate?.alt, candidate?.title, candidate?.caption, candidate?.contextText]
+      .map(item => normalizeContextText(item))
+      .filter((item): item is string => item !== undefined),
+  )]
+  if (pageContext.length > 0) parts.push(`页面上下文：${pageContext.join('；')}`)
+
+  const legendLabels = extractLegendLabels(ocrText)
+  if (legendLabels.length > 0) {
+    parts.push(`OCR 识别到的图例/标签：${legendLabels.join('、')}`)
+    parts.push('未确认图例标签与线段颜色的对应关系；不要按标签顺序推断曲线颜色、高低或优劣。')
+  }
+  return parts.length === 0 ? undefined : truncate(parts.join('；'), MAX_OCR_TEXT_CHARS)
+}
+
+function extractLegendLabels(text: string): string[] {
+  const labels = text.split(/[^A-Za-z0-9]+/u)
+    .map(item => item.trim())
+    .filter(item => /^(wd|l2|adamw|adam|weight\s*decay|regularization|accuracy|epoch|loss|test\s*error)$/i.test(item))
+  return [...new Set(labels)].slice(0, 8)
+}
+
+function normalizeContextText(value: string | undefined): string | undefined {
+  const text = (value ?? '').trim()
+  return text.length === 0 ? undefined : text
 }
 
 interface FetchedResource {

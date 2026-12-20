@@ -19,7 +19,7 @@ import type {
   WebCrawlPageFailure,
 } from './types.ts'
 
-const DEFAULT_MAX_PAGES = 1
+const DEFAULT_MAX_PAGES = 4
 const ABSOLUTE_MAX_PAGES = 10
 const DEFAULT_REQUEST_DELAY_MS = 200
 const MAX_CRAWL_DEPTH = 2
@@ -83,6 +83,13 @@ export async function crawlWebSite(
     pages.push(await buildPage(fetched, instruction, extractor, options.signal))
 
     if (next.depth >= MAX_CRAWL_DEPTH) continue
+    for (const link of fetched.paginationLinks) {
+      if (attempts + queue.length >= maxPages) break
+      if (visited.has(link)) continue
+      if (sameSite && siteKey(link) !== startSite) continue
+      visited.add(link)
+      queue.unshift({ url: link, depth: next.depth + 1 })
+    }
     for (const link of fetched.links) {
       if (attempts + queue.length >= maxPages) break
       if (visited.has(link)) continue

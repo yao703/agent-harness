@@ -10,12 +10,17 @@
 
 import { nativeFetch } from '../../providers/deepseek/transport.ts'
 import { cleanHtml, cleanPlainText } from './html.ts'
+import { describeHostBlock, rememberHostFailure } from './host-memory.ts'
+import { describeListingPage } from './listing.ts'
 import { WebFetchError } from './types.ts'
 import type { WebFetchOptions, WebFetchOutput } from './types.ts'
 
-const DEFAULT_TIMEOUT_MS = 8_000
+const DEFAULT_TIMEOUT_MS = 12_000
 const DEFAULT_MAX_CHARS = 2_000
 const USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+  + 'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+const MOBILE_USER_AGENT =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) '
   + 'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1'
 const WECHAT_USER_AGENT =
@@ -34,6 +39,10 @@ export async function fetchWebPage(
   const fetchImpl = options.fetch ?? nativeFetch
   const timeoutMs = resolvePositive(options.timeoutMs, DEFAULT_TIMEOUT_MS)
   const maxChars = resolvePositive(options.maxChars, DEFAULT_MAX_CHARS)
+  const blockedHost = describeHostBlock(target)
+  if (blockedHost !== undefined) {
+    throw new WebFetchError('UNREACHABLE_HOST', blockedHost)
+  }
   const parentSignal = options.signal
 
   if (parentSignal?.aborted === true) {
@@ -71,7 +80,17 @@ export async function fetchWebPage(
     try {
       response = await fetchWithZhihuFallback(fetchImpl, target, controller.signal)
     } catch (error: unknown) {
-      throw classifyRequestFailure(error, parentSignal, timedOut, timeoutMs)
+      const failure = classifyRequestFailure(error, parentSignal, timedOut, timeoutMs)
+      if (failure.code === 'TRANSPORT_ERROR') {
+        rememberHostFailure(target, 'transport', errorMessage(error))
+      } else if (failure.code === 'TIMEOUT') {
+        rememberHostFailure(target, 'timeout', `超过 ${timeoutMs}ms 无响应`)
+      }
+      throw failure
+    }
+
+    if (response.status === 502) {
+      rememberHostFailure(target, 'gateway', 'HTTP 502 网关错误')
     }
 
     if (!response.ok) {
@@ -130,14 +149,26 @@ export async function fetchWebPage(
       ? cleanHtml(body, maxChars)
       : cleanPlainText(body, maxChars)
 
+    const finalUrl = response.url.length > 0 ? response.url : target
+    if (isBlockedPublicPage(target, finalUrl, cleaned.title, body, cleaned.textLength)) {
+      throw new WebFetchError(
+        'BLOCKED',
+        '该页面要求登录、访客验证或验证码；公开抓取未获得有效正文，请换用其他公开来源，不要根据登录页或空页面推断。',
+        { cause: response },
+      )
+    }
+    const imageUrls = extractPublicImageUrls(body, target)
+    const imageNote = imageUrls.length > 0 ? `\nimages=${imageUrls.join(', ')}` : ''
+    const listingNote = describeListingPage(target, body)
+
     return {
       url: target,
-      finalUrl: response.url.length > 0 ? response.url : target,
+      finalUrl,
       status: response.status,
       contentType,
       title: cleaned.title,
-      text: cleaned.text,
-      textLength: cleaned.textLength,
+      text: listingNote + cleaned.text + imageNote,
+      textLength: listingNote.length + cleaned.textLength + imageNote.length,
       truncated: cleaned.truncated,
     }
   } finally {
@@ -146,12 +177,58 @@ export async function fetchWebPage(
   }
 }
 
+
+
+function extractPublicImageUrls(body: string, baseUrl: string): string[] {
+  const urls = new Set<string>()
+
+  const add = (raw: string) => {
+    const value = raw.trim()
+    if (!value) return
+    try {
+      urls.add(new URL(value, baseUrl).toString())
+    } catch {
+      if (/^https?:\/\//i.test(value)) urls.add(value)
+    }
+  }
+
+  const imgMatches = body.matchAll(/<img[^>]+(?:src|srcset)=["']([^"']+)["']/gi)
+  for (const match of imgMatches) add(match[1])
+
+  const markdownMatches = body.matchAll(/!\[[^\]]*\]\((https?:[^)\s]+)/gi)
+  for (const match of markdownMatches) add(match[1])
+
+  return [...urls].filter(url => /^https?:\/\//i.test(url)).slice(0, 8)
+}
+
+function isBlockedPublicPage(
+  url: string,
+  finalUrl: string,
+  title: string,
+  body: string,
+  textLength: number,
+): boolean {
+  const location = `${url} ${finalUrl} ${title}`.toLowerCase()
+  const head = body.slice(0, 1000).toLowerCase()
+  const hardBlocked = /visitor\.passport|passport\.weibo|login\.weibo|验证码中间页|安全验证|captcha|interception|verify-identity/i.test(location)
+  const loginWall = /visitor\.passport|passport\.weibo|login\.weibo|请登录|登录后查看|sign in to|verify your identity|安全验证|captcha/i.test(head)
+  return hardBlocked || (loginWall && textLength === 0)
+}
+
+function shouldRetryAlternateUA(status: number): boolean {
+  return status === 403 || status === 429 || status === 502
+}
+
 async function fetchWithZhihuFallback(
   fetchImpl: typeof fetch,
   target: string,
   signal: AbortSignal,
 ): Promise<Response> {
   const first = await sendFetch(fetchImpl, target, USER_AGENT, signal)
+  if (!isZhihuUrl(target) && shouldRetryAlternateUA(first.status)) {
+    const alternate = await sendFetch(fetchImpl, target, MOBILE_USER_AGENT, signal)
+    if (!shouldRetryAlternateUA(alternate.status)) return alternate
+  }
   if (first.status !== 403 || !isZhihuUrl(target)) return first
 
   const wechat = await sendFetch(fetchImpl, target, WECHAT_USER_AGENT, signal)
@@ -237,6 +314,37 @@ export function compactZhihuMember(body: string): string | undefined {
   const token = typeof record['url_token'] === 'string' ? record['url_token'] : ''
   const name = typeof record['name'] === 'string' ? record['name'] : ''
   return `zhihu_member ${token} ${name} ${parts.join(' ')} fetched_at=${new Date().toISOString()}`
+}
+
+function readVoteupCount(item: Record<string, unknown>): number {
+  const nested = (path: string[]): unknown => {
+    let cur: unknown = item
+    for (const key of path) {
+      if (typeof cur !== 'object' || cur === null) return undefined
+      cur = (cur as Record<string, unknown>)[key]
+    }
+    return cur
+  }
+
+  const candidates: unknown[] = [
+    item['voteup_count'],
+    item['voteups_count'],
+    nested(['voteup_info', 'voteup_count']),
+    nested(['voteup_info', 'count']),
+    nested(['voteup_info', 'voteupCount']),
+    nested(['reaction', 'statistics', 'voteup_count']),
+    nested(['reaction', 'statistics', 'voteupCount']),
+    nested(['stats', 'voteup_count']),
+    nested(['stats', 'voteupCount']),
+  ]
+
+  for (const raw of candidates) {
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+    if (typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw))) {
+      return Number(raw)
+    }
+  }
+  return 0
 }
 
 const ZHIHU_ASOF_PATTERN = /^\/api\/v4\/members\/[^/]+\/answers$/
@@ -457,8 +565,7 @@ export function compactZhihuAnswers(
           ? (question as Record<string, unknown>)['title']
           : item['question_title'],
       )
-      const voteRaw = item['voteup_count'] ?? item['voteups_count']
-      const vote = typeof voteRaw === 'number' && Number.isFinite(voteRaw) ? voteRaw : 0
+      const vote = readVoteupCount(item)
       const excerpt = plainText(item['excerpt'] ?? item['content']).slice(0, 80)
       if (questionTitle.length === 0 && excerpt.length === 0) continue
       entries.push(
