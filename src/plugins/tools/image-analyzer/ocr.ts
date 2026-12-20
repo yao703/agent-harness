@@ -14,8 +14,8 @@ import { ImageAnalyzerError } from './types.ts'
 import type { ImageOcrEngine, ImageOcrRequest, ImageOcrResult } from './types.ts'
 
 const TESSERACT_MODULE = 'tesseract.js'
-const DEFAULT_LANGUAGES = 'chi_sim+eng'
-const DEFAULT_OCR_TIMEOUT_MS = 90_000
+const DEFAULT_LANGUAGES = 'eng'
+const DEFAULT_OCR_TIMEOUT_MS = 15_000
 const LSTM_ONLY_OEM = 1
 
 interface TesseractPageLike {
@@ -82,6 +82,21 @@ export function createTesseractOcrEngine(
         } catch (error: unknown) {
           if (timedOut || request.signal?.aborted === true) {
             resetWorker(languageKey)
+            throw error
+          }
+          // A broken or missing language pack poisons the worker for the whole
+          // request, so fall back to Latin script once before giving up.
+          if (languages.length > 1) {
+            resetWorker(languageKey)
+            const fallback = await withTimeout(
+              recognizeWithWorker(['eng'], 'eng', cachePath, request),
+              request.signal,
+              timeoutMs,
+              () => {
+                timedOut = true
+              },
+            )
+            return toOcrResult(fallback)
           }
           throw error
         }

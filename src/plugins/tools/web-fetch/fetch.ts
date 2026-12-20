@@ -216,7 +216,9 @@ function isBlockedPublicPage(
 }
 
 function shouldRetryAlternateUA(status: number): boolean {
-  return status === 403 || status === 429 || status === 502
+  // 502 comes from the upstream gateway, so another User-Agent cannot help;
+  // retrying it only burns another full timeout on a blocked host.
+  return status === 403 || status === 429
 }
 
 async function fetchWithZhihuFallback(

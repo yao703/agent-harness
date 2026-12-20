@@ -1,3 +1,4 @@
+import { recordListingPage } from './listing-ledger.ts'
 /**
  * Deterministic listing-page ledger.
  *
@@ -119,6 +120,20 @@ function tagOf(row: ListingRow): string {
 }
 
 /** Summarize one listing page and keep a per-column running tally. */
+function cumulativeLine(
+  url: string,
+  columnKey: string,
+  months: Map<string, { total: number; own: number }>,
+): string {
+  const ownByMonth = [...months.entries()].map(
+    ([month, bucket]) => [month, bucket.own] as [string, number],
+  )
+  const totals = recordListingPage(columnKey, url, ownByMonth)
+  if (totals.pages < 2) return ''
+  return '累计本院发布 ' + totals.own + ' 条（本 run 已读 ' + totals.pages
+    + ' 页、按页去重）；累计按月：' + totals.monthLine
+}
+
 export function describeListingPage(url: string, html: string): string {
   const rows = readRows(html, baseUrlOf(url))
   if (rows.length < MIN_ROWS_FOR_SUMMARY) return ''
@@ -165,6 +180,8 @@ export function describeListingPage(url: string, html: string): string {
       + '）= 原创 ' + original + ' + 校内其他单位转发 ' + otherUnit + ' + 未标注来源 ' + untagged + '（列表共 ' + all.length + ' 条）',
     '按月本院发布：' + monthOwnLine,
     '统计“该学院发布/发布了多少条”时取上面的本院发布数，按题目所问的月份相加；转发自其他学院 ' + college + ' 条不计入（' + key + '）',
+    '本页仅 ' + all.length + ' 条，列表按发布时间倒序排（第 1 页最新）：目标日期早于本页最早日期时把分页序号 listN 调大，晚于本页最晚日期时调小，直到页区间覆盖目标区间',
+    cumulativeLine(url, key, months),
   ].join('\n')
 }
 

@@ -195,9 +195,13 @@ async function analyzeFetchedImage(
     }
   } catch (error: unknown) {
     if (isFatalImageError(error)) throw error
+    // Pixel geometry still answers "what does this chart compare" even when
+    // OCR is unavailable, so hand the model the structure instead of nothing.
+    const pixelChart = format === 'png' ? describeChartPng(resource.bytes, undefined) : undefined
     return {
       ...common,
       error: `OCR 失败：${errorMessage(error)}`,
+      ...(pixelChart === undefined ? {} : { chartContext: pixelChart }),
     }
   }
 }
