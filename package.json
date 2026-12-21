@@ -311,5 +311,10 @@
   },
   "bin": {
     "my-agent": "./entry.mjs"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "tesseract.js"
+    ]
   }
 }

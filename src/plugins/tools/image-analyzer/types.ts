@@ -48,6 +48,13 @@ export interface ImageOcrRequest {
   readonly contentType?: string
   /** Cancellation from the active Agent task. */
   readonly signal?: AbortSignal
+  /** Optional crop inside the image, used to re-read a chart's axis labels. */
+  readonly rectangle?: {
+    readonly left: number
+    readonly top: number
+    readonly width: number
+    readonly height: number
+  }
 }
 
 /** Text extracted from one image. */

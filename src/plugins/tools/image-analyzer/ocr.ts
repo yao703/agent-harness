@@ -28,7 +28,10 @@ interface TesseractResultLike {
 }
 
 interface TesseractWorkerLike {
-  recognize(image: Uint8Array): Promise<TesseractResultLike>
+  recognize(
+    image: Uint8Array,
+    options?: Readonly<Record<string, unknown>>,
+  ): Promise<TesseractResultLike>
   setParameters?(parameters: Readonly<Record<string, string>>): Promise<unknown>
   terminate(): Promise<unknown>
 }
@@ -118,7 +121,10 @@ async function recognizeWithWorker(
       user_defined_dpi: '300',
     })
   }
-  return worker.recognize(request.image)
+  return worker.recognize(
+    request.image,
+    request.rectangle === undefined ? undefined : { rectangle: request.rectangle },
+  )
 }
 
 function enqueue<T>(task: () => Promise<T>): Promise<T> {

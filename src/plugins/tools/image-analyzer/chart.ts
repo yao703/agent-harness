@@ -143,7 +143,24 @@ function compressRanges(values: number[]): string {
  * so length alone is not enough: prefer a run that reads left to right in the
  * text and that starts at zero.
  */
+/**
+ * Axis labels sit on the last non-empty line; earlier lines hold the plot's
+ * numeric annotations (value labels, legends), which would otherwise pollute
+ * the arithmetic search.
+ */
 function parseAxisLabels(text: string, tickCount: number): { start: number; step: number } | undefined {
+  const lines = text
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line.length > 0)
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const parsed = parseAxisLabelsFromLine(lines[index] as string, tickCount)
+    if (parsed !== undefined) return parsed
+  }
+  return undefined
+}
+
+function parseAxisLabelsFromLine(text: string, tickCount: number): { start: number; step: number } | undefined {
   if (tickCount < 2) return undefined
   const positions = new Map<number, number>()
   for (const match of text.matchAll(/(?<![\d.])-?\d+(?![\d.])/g)) {
@@ -157,15 +174,20 @@ function parseAxisLabels(text: string, tickCount: number): { start: number; step
     for (const second of numbers) {
       const step = second - start
       if (step <= 0) continue
-      let count = 1
-      while (positions.has(start + count * step)) count += 1
-      if (count !== tickCount) continue
-      const values = Array.from({ length: count }, (_, index) => start + index * step)
-      const last = values[values.length - 1] ?? start
+      // OCR regularly drops a tick (25 read as "p"), so count how many grid
+      // positions are present instead of requiring an unbroken run.
+      const values: number[] = []
+      for (let index = 0; index < tickCount; index += 1) {
+        const candidate = start + index * step
+        if (positions.has(candidate)) values.push(candidate)
+      }
+      const missing = tickCount - values.length
+      if (values.length < 2 || missing > 2) continue
+      const last = start + (tickCount - 1) * step
       let ascending = true
       for (let index = 1; index < values.length; index += 1) {
-        const previous = positions.get(values[index - 1] ?? start) ?? -1
-        const current = positions.get(values[index] ?? start) ?? -1
+        const previous = positions.get(values[index - 1] as number) ?? -1
+        const current = positions.get(values[index] as number) ?? -1
         if (current < previous) ascending = false
       }
       let score = 0
@@ -173,6 +195,7 @@ function parseAxisLabels(text: string, tickCount: number): { start: number; step
       if (start === 0) score += 3
       else if (start < 0 && last > 0) score += 2
       if (Math.abs(start) <= 5_000 && Math.abs(last) <= 50_000) score += 1
+      if (missing === 1) score -= 1
       const better = best === undefined
         || score > best.score
         || (score === best.score && Math.abs(start) < Math.abs(best.start))

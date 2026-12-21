@@ -118,6 +118,16 @@ export function requireImageAnalyzerUrl(value: string): string {
   }
 }
 
+function pngSize(bytes: Uint8Array): { width: number; height: number } | undefined {
+  if (bytes.length < 24) return undefined
+  const signature = [137, 80, 78, 71, 13, 10, 26, 10]
+  for (let i = 0; i < signature.length; i += 1) {
+    if (bytes[i] !== signature[i]) return undefined
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  return { width: view.getUint32(16), height: view.getUint32(20) }
+}
+
 async function analyzeCandidate(
   candidate: ImageCandidate,
   fetchImpl: typeof fetch,
@@ -178,18 +188,42 @@ async function analyzeFetchedImage(
       ...(contentType.length === 0 ? {} : { contentType }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     })
-    const chartData = format === 'png'
-      ? describeChartPng(resource.bytes, result.text)
-      : undefined
-    const pageChartContext = summarizeChartContext(candidate, result.text)
+    // Charts keep their scale labels in a thin band along the bottom edge; a
+    // second pass over just that strip reads them far more reliably than the
+    // whole figure does.
+    let ocrText = result.text
+    if (format === 'png') {
+      const size = pngSize(resource.bytes)
+      if (size !== undefined && size.height > 60) {
+        const bandHeight = Math.max(24, Math.round(size.height * 0.14))
+        try {
+          const strip = await ocr.recognize({
+            image: resource.bytes,
+            ...(contentType.length === 0 ? {} : { contentType }),
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+            rectangle: {
+              left: 0,
+              top: size.height - bandHeight,
+              width: size.width,
+              height: bandHeight,
+            },
+          })
+          if (strip.text.trim().length > 0) ocrText = `${ocrText}\n${strip.text}`
+        } catch (error: unknown) {
+          if (isFatalImageError(error)) throw error
+        }
+      }
+    }
+    const chartData = format === 'png' ? describeChartPng(resource.bytes, ocrText) : undefined
+    const pageChartContext = summarizeChartContext(candidate, ocrText)
     const chartContext = [chartData, pageChartContext]
       .filter((item): item is string => item !== undefined)
       .join('\n') || undefined
     return {
       ...common,
-      ...(result.text.length === 0
+      ...(ocrText.length === 0
         ? {}
-        : { text: truncate(result.text, MAX_OCR_TEXT_CHARS) }),
+        : { text: truncate(ocrText, MAX_OCR_TEXT_CHARS) }),
       ...(result.confidence === undefined ? {} : { confidence: result.confidence }),
       ...(chartContext === undefined ? {} : { chartContext }),
     }
