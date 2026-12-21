@@ -64,6 +64,11 @@ export interface RunPromptLoopOptions {
 }
 
 const MAX_TOOL_ROUNDS = 12
+/**
+ * Wall-clock budget for one question. The platform kills a run at 180s and a
+ * killed run scores nothing, so stop searching early enough to still answer.
+ */
+const QUESTION_BUDGET_MS = 150_000
 const EMPTY_ANSWER_FALLBACK = '基于现有信息无法确定'
 
 /** Run one prompt and return its final answer with the trace location. */
@@ -110,6 +115,7 @@ export async function runPromptLoop(options: RunPromptLoopOptions): Promise<stri
     { role: 'user', content: options.prompt },
   ]
   const turn = 1
+  const questionStartedAt = Date.now()
   let finalAnswer = ''
   let rounds = 0
 
@@ -121,13 +127,16 @@ export async function runPromptLoop(options: RunPromptLoopOptions): Promise<stri
   })
 
   while (true) {
-    if (rounds >= MAX_TOOL_ROUNDS) {
+    const elapsedMs = Date.now() - questionStartedAt
+    if (rounds >= MAX_TOOL_ROUNDS || elapsedMs >= QUESTION_BUDGET_MS) {
       console.error(
-        `[已达到 ${MAX_TOOL_ROUNDS} 轮工具调用上限，停止继续检索。]`,
+        rounds >= MAX_TOOL_ROUNDS
+          ? `[已达到 ${MAX_TOOL_ROUNDS} 轮工具调用上限，停止继续检索。]`
+          : `[已用 ${Math.round(elapsedMs / 1000)} 秒，用完本题时间预算，停止继续检索。]`,
       )
       working.push({
         role: 'user',
-        content: '[工具调用次数已达上限，不能再调用任何工具。请立即基于上面已获取到的全部信息给出最终答案：直接输出答案本身，不要留空，不要解释检索过程。]',
+        content: '[不能再调用任何工具。请立即基于上面已获取到的全部信息给出最终答案：直接输出答案本身，不要留空，不要解释检索过程。]',
       })
       const finalRound = await streamRound(options.adapter, working, [])
       finalAnswer = finalRound.text
@@ -160,7 +169,8 @@ export async function runPromptLoop(options: RunPromptLoopOptions): Promise<stri
 
     for (const call of round.toolCalls) {
       const startedAt = Date.now()
-      const result = await executeToolCall(options.tools, call)
+      const remainingMs = QUESTION_BUDGET_MS - (startedAt - questionStartedAt)
+      const result = await awaitWithBudget(executeToolCall(options.tools, call), remainingMs)
       const endedAt = Date.now()
       options.trace.append({
         turn,
@@ -236,6 +246,39 @@ function traceToolResult(content: string): unknown {
     return JSON.parse(content) as unknown
   } catch {
     return content
+  }
+}
+
+/**
+ * Give a single tool call only the time left in the question budget, so one
+ * hanging request cannot push the whole run past the platform's cut-off.
+ */
+async function awaitWithBudget(
+  pending: Promise<ToolExecutionResult>,
+  budgetMs: number,
+): Promise<ToolExecutionResult> {
+  if (budgetMs <= 0) {
+    return {
+      content: JSON.stringify({ error: '本题时间预算已用尽，工具未执行。' }),
+      isError: true,
+    }
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const expired = new Promise<ToolExecutionResult>(resolve => {
+    timer = setTimeout(() => {
+      resolve({
+        content: JSON.stringify({
+          error: `工具调用超出本题剩余时间预算（${Math.round(budgetMs / 1000)}s），已中断。`,
+        }),
+        isError: true,
+      })
+    }, budgetMs)
+  })
+  pending.catch(() => undefined)
+  try {
+    return await Promise.race([pending, expired])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 }
 
