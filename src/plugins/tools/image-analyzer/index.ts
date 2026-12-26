@@ -7,6 +7,7 @@
  */
 
 import { analyzeImageSource } from './analyze.ts'
+import { VISION_DESCRIPTION_QUESTION, describeImageWithVision, visionEnabled } from './vision.ts'
 import { ImageAnalyzerError } from './types.ts'
 import type {
   ImageAnalyzerOptions,
@@ -86,8 +87,13 @@ ${seen}`,
         })
         const analysis = formatImageAnalysis(output)
         analyzedByUrl.set(url, analysis)
+        const visionNote = visionEnabled()
+          ? await describeImageWithVision({ url, question: VISION_DESCRIPTION_QUESTION })
+              .then(answer => `视觉直读（模型直读、未经核验；涉及数值一律以图表/OCR 计算为准）：${answer.text}\n\n`)
+              .catch(error => `视觉直读不可用：${error instanceof Error ? error.message : String(error)}\n\n`)
+          : ''
         return {
-          content: `${analysis}
+          content: visionNote + `${analysis}
 
 提示：同一图片只需分析一次。若这里的信息已经足够回答，请直接给出最终答案。`,
         }

@@ -11,14 +11,22 @@ const DEFAULT_BASE_URL = 'https://open.bigmodel.cn/api/paas/v4'
 const DEFAULT_MODEL = 'glm-4v-flash'
 const DEFAULT_TIMEOUT_MS = 25_000
 
+/** Asked when the caller gives no question: a plain description of what is visible. */
+export const VISION_DESCRIPTION_QUESTION =
+  '用两三句描述图中可见的内容：主要物体或人物、场景，以及明显的颜色、可见的品牌名或文字。'
+  + '不要推测数字或图表数值。'
+
 const INSTRUCTION =
   'Read the single image and answer the question from what is visible only. '
   + 'If the image does not contain the answer, say so in one short sentence. '
   + 'Answer in under 60 words; no preamble.'
 
 export interface VisionRequest {
-  readonly bytes: Uint8Array
-  readonly mime: string
+  /** Raw image bytes; ignored when `url` is given. */
+  readonly bytes?: Uint8Array
+  readonly mime?: string
+  /** Public image URL, forwarded to the endpoint untouched. */
+  readonly url?: string
   readonly question: string
   readonly timeoutMs?: number
   readonly fetchImpl?: typeof fetch
@@ -65,7 +73,12 @@ export async function describeImageWithVision(request: VisionRequest): Promise<V
   const fetchImpl = request.fetchImpl ?? fetch
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), request.timeoutMs ?? DEFAULT_TIMEOUT_MS)
-  const dataUrl = `data:${request.mime};base64,${Buffer.from(request.bytes).toString('base64')}`
+  const imageUrl = request.url !== undefined && request.url.trim().length > 0
+    ? request.url.trim()
+    : request.bytes !== undefined
+      ? `data:${request.mime ?? 'image/png'};base64,${Buffer.from(request.bytes).toString('base64')}`
+      : undefined
+  if (imageUrl === undefined) throw new Error('视觉调用缺少图片地址或字节。')
   try {
     const response = await fetchImpl(`${baseUrl()}/chat/completions`, {
       method: 'POST',
@@ -76,7 +89,7 @@ export async function describeImageWithVision(request: VisionRequest): Promise<V
         messages: [{
           role: 'user',
           content: [
-            { type: 'image_url', image_url: { url: dataUrl } },
+            { type: 'image_url', image_url: { url: imageUrl } },
             { type: 'text', text: `${INSTRUCTION}\n\nQuestion: ${request.question}` },
           ],
         }],
