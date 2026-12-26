@@ -225,7 +225,7 @@ describe('parseDuckDuckGoLite', () => {
 })
 
 describe('searchWeb failover', () => {
-  it('uses Firecrawl first and requests Markdown page bodies', async () => {
+  it('uses Firecrawl first and asks for snippets only', async () => {
     let requestBody: unknown
     let authorization: string | null = null
     const fetchImpl: typeof fetch = async (input, init) => {
@@ -246,7 +246,6 @@ describe('searchWeb failover', () => {
     expect(requestBody).toEqual({
       query: '湛江天气',
       limit: 5,
-      scrapeOptions: { formats: ['markdown'] },
     })
   })
 
