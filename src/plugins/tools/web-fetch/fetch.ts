@@ -10,6 +10,7 @@
 
 import { nativeFetch } from '../../providers/deepseek/transport.ts'
 import { cleanHtml, cleanPlainText } from './html.ts'
+import { collectDataFiles, describeDataFiles } from './data-files.ts'
 import { describeHostBlock, rememberHostFailure } from './host-memory.ts'
 import { describeListingPage } from './listing.ts'
 import { scrapeWithFirecrawl } from './scrape.ts'
@@ -111,6 +112,10 @@ const BOILERPLATE_LINE = [
   /secure \.gov websites? use https/i,
   /share sensitive information only on official/i,
   /^a$|^lock \($|^\)$/i,
+  /^here.{0,3}s how you know$/i,
+  /^(?:organization in the united states\.?|secure websites\.?)$/i,
+  /^\)?\s*or https:\/\/ means you/i,
+  /^breadcrumb$/i,
 ]
 
 /** True when a block carries aligned value rows, i.e. it is a table. */
@@ -314,6 +319,7 @@ async function fetchDirect(
     const cleaned = isHtmlContentType(contentType) || looksLikeHtml(body)
       ? cleanHtml(body, EXTRACT_CHARS)
       : cleanPlainText(body, EXTRACT_CHARS)
+    const fileNote = describeDataFiles(collectDataFiles(body, target))
 
     const finalUrl = response.url.length > 0 ? response.url : target
     if (isBlockedPublicPage(target, finalUrl, cleaned.title, body, cleaned.textLength)) {
@@ -333,7 +339,7 @@ async function fetchDirect(
       status: response.status,
       contentType,
       title: cleaned.title,
-      text: listingNote + cleaned.text + imageNote,
+      text: fileNote + listingNote + cleaned.text + imageNote,
       textLength: listingNote.length + cleaned.textLength + imageNote.length,
       truncated: cleaned.truncated,
     }
