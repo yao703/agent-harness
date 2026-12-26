@@ -12,6 +12,7 @@ import { nativeFetch } from '../../providers/deepseek/transport.ts'
 import { cleanHtml, cleanPlainText } from './html.ts'
 import { describeHostBlock, rememberHostFailure } from './host-memory.ts'
 import { describeListingPage } from './listing.ts'
+import { scrapeWithFirecrawl } from './scrape.ts'
 import { WebFetchError } from './types.ts'
 import type { WebFetchOptions, WebFetchOutput } from './types.ts'
 
@@ -30,8 +31,50 @@ const WECHAT_USER_AGENT =
 const DEFAULT_ACCEPT_LANGUAGE = 'zh-CN,zh;q=0.9'
 const DEFAULT_REFERER = 'https://www.zhihu.com/'
 
-/** Fetch one page and return cleaned text suitable for a model. */
+/**
+ * Fetch one page for the model.
+ *
+ * A direct read is tried first. When the site answers with a bot challenge, an
+ * unsupported content type (PDF) or a transport failure, the page is scraped
+ * through Firecrawl instead, so official documents stay readable.
+ */
 export async function fetchWebPage(
+  url: string,
+  options: WebFetchOptions = {},
+): Promise<WebFetchOutput> {
+  try {
+    return await fetchDirect(url, options)
+  } catch (error: unknown) {
+    if (!isScrapeableFailure(error)) throw error
+    const scraped = await tryFirecrawlScrape(
+      normalizeFetchUrl(url),
+      resolvePositive(options.timeoutMs, DEFAULT_TIMEOUT_MS),
+      resolvePositive(options.maxChars, DEFAULT_MAX_CHARS),
+      options.signal,
+      options.fetch ?? nativeFetch,
+    )
+    if (scraped !== undefined) return scraped
+    throw error
+  }
+}
+
+/** Whether a direct-read failure is worth retrying through Firecrawl. */
+function isScrapeableFailure(error: unknown): boolean {
+  if (!(error instanceof WebFetchError)) return false
+  switch (error.code) {
+    case 'UNSUPPORTED_CONTENT':
+    case 'BLOCKED':
+    case 'TRANSPORT_ERROR':
+    case 'UNREACHABLE_HOST':
+    case 'HTTP_ERROR':
+      return true
+    default:
+      return false
+  }
+}
+
+/** Read one page directly over HTTPS and clean it. */
+async function fetchDirect(
   url: string,
   options: WebFetchOptions = {},
 ): Promise<WebFetchOutput> {
@@ -600,6 +643,41 @@ export function compactZhihuAnswers(
     title: '知乎回答分页（仅保留时间戳）',
     text: `zhihu_answers offset=${offset} limit=${limit} total=${totalText} `
       + `count=${times.length} 每项为 epoch=日期(UTC+8)：${dated.join(', ')}`,
+  }
+}
+
+/**
+ * Fall back to Firecrawl for content the native transport cannot read (PDFs and
+ * other binaries). Returns undefined when the fallback is unavailable, so the
+ * original error still explains the failure.
+ */
+async function tryFirecrawlScrape(
+  url: string,
+  timeoutMs: number,
+  maxChars: number,
+  signal: AbortSignal | undefined,
+  fetchImpl: typeof fetch,
+): Promise<WebFetchOutput | undefined> {
+  try {
+    const scraped = await scrapeWithFirecrawl(url, {
+      timeoutMs,
+      maxChars,
+      fetch: fetchImpl,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    return {
+      url,
+      finalUrl: url,
+      status: 200,
+      contentType: 'text/markdown',
+      title: scraped.title,
+      text: scraped.text,
+      textLength: scraped.text.length,
+      truncated: scraped.text.length >= maxChars,
+    }
+  } catch (error: unknown) {
+    console.error(`[web_fetch] Firecrawl 兜底不可用：${errorMessage(error)}`)
+    return undefined
   }
 }
 
