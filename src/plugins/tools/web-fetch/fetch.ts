@@ -102,12 +102,66 @@ function writePageCache(url: string, page: WebFetchOutput): void {
  * Slice one cached body. Long pages are disclosed progressively: the model gets
  * a compact window plus the offset that continues it, instead of a silent cut.
  */
+/** Lines that carry no page-specific meaning and repeat on every page of a site. */
+const BOILERPLATE_LINE = [
+  /^skip to (?:the )?(?:main )?content$/i,
+  /an official website of the united states government/i,
+  /official websites? use \.gov/i,
+  /\.gov website belongs to an official government/i,
+  /secure \.gov websites? use https/i,
+  /share sensitive information only on official/i,
+  /^a$|^lock \($|^\)$/i,
+]
+
+/** True when a block carries aligned value rows, i.e. it is a table. */
+function looksTabular(block: string): boolean {
+  const lines = block.split('\n').filter(line => line.trim().length > 0)
+  if (lines.length < 2) return false
+  const piped = lines.filter(line => (line.match(/\|/g) ?? []).length >= 2)
+  if (piped.length >= 2) return true
+  const aligned = lines.filter(line => {
+    const cells = line.split(/\s{2,}|\t/).filter(cell => cell.trim().length > 0)
+    return cells.length >= 3 && cells.filter(cell => /\d/.test(cell)).length >= 2
+  })
+  return aligned.length >= 3
+}
+
+/** Drop site chrome so it cannot crowd out the content a question needs. */
+function stripBoilerplate(text: string): string[] {
+  return text
+    .split('\n')
+    .filter(line => {
+      const trimmed = line.trim()
+      if (trimmed.length === 0 || trimmed.length > 240) return true
+      return !BOILERPLATE_LINE.some(pattern => pattern.test(trimmed))
+    })
+    .join('\n')
+    .split(/\n{2,}/)
+}
+
+/**
+ * Order a page by information density: tables first, then narrative.
+ *
+ * Long reports and government table pages bury the numbers a question needs
+ * behind pages of prose, so a first slice is all narrative and the same page
+ * has to be fetched again for the table. Leading with tabular blocks makes one
+ * fetch enough for table questions; pages without a table are returned as-is.
+ */
+export function orderForReading(text: string): string {
+  const kept = stripBoilerplate(text).filter(block => block.trim().length > 0)
+  const tables = kept.filter(block => looksTabular(block))
+  const prose = kept.filter(block => !looksTabular(block))
+  const stripped = kept.join('\n\n')
+  if (tables.length === 0) return stripped === text ? text : stripped
+  return [...tables, ...prose].join('\n\n')
+}
+
 function projectPage(
   page: WebFetchOutput,
   offset: number,
   maxChars: number,
 ): WebFetchOutput {
-  const full = page.text
+  const full = orderForReading(page.text)
   const from = Math.min(offset, full.length)
   const slice = full.slice(from, from + maxChars)
   const end = from + slice.length
