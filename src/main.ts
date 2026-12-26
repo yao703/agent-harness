@@ -41,8 +41,14 @@ function applyConnectionOverride(
   }
 }
 
-process.exitCode = await runCli(
+const exitCode = await runCli(
   process.argv.slice(2),
   { stdout: process.stdout, stderr: process.stderr, env: process.env },
   dispatch,
 )
+// OCR workers and keep-alive sockets keep the event loop alive after the answer
+// is written; drain stdout and exit so the runner never waits on its timeout.
+await new Promise<void>(resolve => {
+  process.stdout.write('', () => resolve())
+})
+process.exit(exitCode)

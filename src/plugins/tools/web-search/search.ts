@@ -196,7 +196,7 @@ export async function searchWeb(
   )
 }
 
-/** Primary provider: Firecrawl v2 search with Markdown page bodies. */
+/** Primary provider: Firecrawl v2 search returning title + snippet per hit. */
 async function searchFirecrawl(
   query: string,
   context: ProviderContext,
@@ -223,7 +223,6 @@ async function searchFirecrawl(
     body: JSON.stringify({
       query,
       limit: FIRECRAWL_RESULT_LIMIT,
-      scrapeOptions: { formats: ['markdown'] },
     }),
     fetchImpl: context.fetchImpl,
     timeoutMs: context.timeoutMs,
