@@ -66,9 +66,10 @@ export interface RunPromptLoopOptions {
 const MAX_TOOL_ROUNDS = 12
 /**
  * Wall-clock budget for one question. The platform kills a run at 180s and a
- * killed run scores nothing, so stop searching early enough to still answer.
+ * killed run scores nothing, so stop searching early enough that the final
+ * answer -- which can take 30s+ on a large context -- still finishes in time.
  */
-const QUESTION_BUDGET_MS = 150_000
+const QUESTION_BUDGET_MS = 120_000
 const EMPTY_ANSWER_FALLBACK = '基于现有信息无法确定'
 
 /** Run one prompt and return its final answer with the trace location. */
