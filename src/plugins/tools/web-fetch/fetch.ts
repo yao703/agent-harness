@@ -18,6 +18,10 @@ import type { WebFetchOptions, WebFetchOutput } from './types.ts'
 
 const DEFAULT_TIMEOUT_MS = 20_000
 const DEFAULT_MAX_CHARS = 8_000
+/** Body text kept per page so later offsets can be served without refetching. */
+const EXTRACT_CHARS = 40_000
+const PAGE_CACHE_TTL_MS = 10 * 60 * 1000
+const PAGE_CACHE_MAX_ENTRIES = 24
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
   + 'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
@@ -42,20 +46,85 @@ export async function fetchWebPage(
   url: string,
   options: WebFetchOptions = {},
 ): Promise<WebFetchOutput> {
-  try {
-    return await fetchDirect(url, options)
-  } catch (error: unknown) {
-    if (!isScrapeableFailure(error)) throw error
-    const scraped = await tryFirecrawlScrape(
-      normalizeFetchUrl(url),
-      resolvePositive(options.timeoutMs, DEFAULT_TIMEOUT_MS),
-      resolvePositive(options.maxChars, DEFAULT_MAX_CHARS),
-      options.signal,
-      options.fetch ?? nativeFetch,
-    )
-    if (scraped !== undefined) return scraped
-    throw error
+  const target = normalizeFetchUrl(url)
+  const maxChars = resolvePositive(options.maxChars, DEFAULT_MAX_CHARS)
+  const offset = resolveOffset(options.offset)
+  let page = readPageCache(target)
+  if (page === undefined) {
+    try {
+      page = await fetchDirect(target, {
+        ...options,
+        maxChars: Math.max(maxChars, EXTRACT_CHARS),
+      })
+    } catch (error: unknown) {
+      if (!isScrapeableFailure(error)) throw error
+      page = await tryFirecrawlScrape(
+        target,
+        resolvePositive(options.timeoutMs, DEFAULT_TIMEOUT_MS),
+        EXTRACT_CHARS,
+        options.signal,
+        options.fetch ?? nativeFetch,
+      )
+      if (page === undefined) throw error
+    }
+    writePageCache(target, page)
   }
+  return projectPage(page, offset, maxChars)
+}
+
+interface CachedPage {
+  readonly page: WebFetchOutput
+  readonly storedAt: number
+}
+
+const pageCache = new Map<string, CachedPage>()
+
+/** Serve a page already read in this process, so offsets cost no request. */
+function readPageCache(url: string): WebFetchOutput | undefined {
+  const hit = pageCache.get(url)
+  if (hit === undefined) return undefined
+  if (Date.now() - hit.storedAt > PAGE_CACHE_TTL_MS) {
+    pageCache.delete(url)
+    return undefined
+  }
+  return hit.page
+}
+
+function writePageCache(url: string, page: WebFetchOutput): void {
+  if (pageCache.size >= PAGE_CACHE_MAX_ENTRIES) {
+    const oldest = pageCache.keys().next().value
+    if (oldest !== undefined) pageCache.delete(oldest)
+  }
+  pageCache.set(url, { page, storedAt: Date.now() })
+}
+
+/**
+ * Slice one cached body. Long pages are disclosed progressively: the model gets
+ * a compact window plus the offset that continues it, instead of a silent cut.
+ */
+function projectPage(
+  page: WebFetchOutput,
+  offset: number,
+  maxChars: number,
+): WebFetchOutput {
+  const full = page.text
+  const from = Math.min(offset, full.length)
+  const slice = full.slice(from, from + maxChars)
+  const end = from + slice.length
+  const more = end < full.length
+  return {
+    ...page,
+    text: slice,
+    textLength: full.length,
+    truncated: page.truncated || more,
+    totalChars: full.length,
+    ...(more ? { nextOffset: end } : {}),
+  }
+}
+
+function resolveOffset(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value) || value < 0) return 0
+  return Math.floor(value)
 }
 
 /** Whether a direct-read failure is worth retrying through Firecrawl. */
@@ -189,8 +258,8 @@ async function fetchDirect(
     }
 
     const cleaned = isHtmlContentType(contentType) || looksLikeHtml(body)
-      ? cleanHtml(body, maxChars)
-      : cleanPlainText(body, maxChars)
+      ? cleanHtml(body, EXTRACT_CHARS)
+      : cleanPlainText(body, EXTRACT_CHARS)
 
     const finalUrl = response.url.length > 0 ? response.url : target
     if (isBlockedPublicPage(target, finalUrl, cleaned.title, body, cleaned.textLength)) {

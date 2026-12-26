@@ -13,9 +13,10 @@ import type { WebFetchOptions } from './types.ts'
 export const WEB_FETCH_TOOL_NAME = 'web_fetch' as const
 
 export const WEB_FETCH_TOOL_DESCRIPTION =
-  'Fetch one public web page and return up to 2000 characters of cleaned body text. '
+  'Fetch one public web page and return a cleaned body excerpt (up to 8000 characters). '
   + 'Use this after web_search when the answer depends on details inside a result page, '
   + 'such as weather, prices, scores, schedules, or announcement text. '
+  + 'Long pages reply with totalChars and nextOffset: pass that offset back in to read on. '
   + 'Prefer a relevant result URL; do not fetch search-engine result pages.'
 
 export const WEB_FETCH_PARAMETERS = {
@@ -24,6 +25,11 @@ export const WEB_FETCH_PARAMETERS = {
     url: {
       type: 'string',
       description: 'Absolute HTTP(S) URL of the page to read.',
+    },
+    offset: {
+      type: 'integer',
+      description: 'Character offset to continue from; use nextOffset from the previous reply.',
+      minimum: 0,
     },
   },
   required: ['url'],
@@ -57,9 +63,11 @@ export function createWebFetchTool(options: WebFetchOptions = {}): WebFetchTool 
     parameters: WEB_FETCH_PARAMETERS,
     async execute(input: unknown, context: WebFetchToolContext): Promise<WebFetchToolResult> {
       const url = readUrl(input)
+      const offset = readOffset(input)
       try {
         const output = await fetchWebPage(url, {
           ...options,
+          ...(offset === undefined ? {} : { offset }),
           ...(context.signal === undefined ? {} : { signal: context.signal }),
         })
         return { content: JSON.stringify(output, null, 2) }
@@ -78,6 +86,14 @@ export function createWebFetchTool(options: WebFetchOptions = {}): WebFetchTool 
       }
     },
   }
+}
+
+function readOffset(input: unknown): number | undefined {
+  if (!isRecord(input)) return undefined
+  const value = input.offset
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : undefined
 }
 
 function readUrl(input: unknown): string {

@@ -10,6 +10,8 @@
 export interface WebFetchInput {
   /** Absolute HTTP(S) URL of the page to read. */
   readonly url: string
+  /** Character offset to continue reading a long page from. */
+  readonly offset?: number
 }
 
 /** Stable categories for page-fetch failures. */
@@ -41,6 +43,8 @@ export interface WebFetchOptions {
   readonly timeoutMs?: number
   /** Maximum number of cleaned body characters; defaults to 2000. */
   readonly maxChars?: number
+  /** Character offset into the cleaned body; defaults to 0. */
+  readonly offset?: number
   /** Cancellation from the active Agent task. */
   readonly signal?: AbortSignal
 }
@@ -63,4 +67,8 @@ export interface WebFetchOutput {
   readonly textLength: number
   /** Whether {@link text} was shortened. */
   readonly truncated: boolean
+  /** Full length of the cleaned body, independent of the returned slice. */
+  readonly totalChars?: number
+  /** Offset to pass back in to read the next slice of a long page. */
+  readonly nextOffset?: number
 }
