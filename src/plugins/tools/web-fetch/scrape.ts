@@ -9,6 +9,12 @@ import { nativeFetch } from '../../providers/deepseek/transport.ts'
 
 const FIRECRAWL_SCRAPE_ENDPOINT = 'https://api.firecrawl.dev/v2/scrape'
 
+/**
+ * Once the account is out of credits every later scrape in this process would
+ * fail the same way; remember it so the run stops paying for the round trip.
+ */
+let creditsExhausted = false
+
 /** Inputs for one scrape attempt. */
 export interface FirecrawlScrapeOptions {
   readonly timeoutMs: number
@@ -29,6 +35,7 @@ export async function scrapeWithFirecrawl(
   url: string,
   options: FirecrawlScrapeOptions,
 ): Promise<FirecrawlScrapeResult> {
+  if (creditsExhausted) throw new Error('Firecrawl credits are exhausted for this run')
   const apiKey = (options.apiKey ?? process.env.FIRECRAWL_API_KEY ?? '').trim()
   if (apiKey.length === 0) throw new Error('FIRECRAWL_API_KEY is not configured')
   const fetchImpl = options.fetch ?? nativeFetch
@@ -48,6 +55,7 @@ export async function scrapeWithFirecrawl(
       signal: controller.signal,
     })
     if (!response.ok) {
+      if (response.status === 402) creditsExhausted = true
       throw new Error(`Firecrawl scrape failed with HTTP ${response.status}`)
     }
     const payload: unknown = await response.json()
