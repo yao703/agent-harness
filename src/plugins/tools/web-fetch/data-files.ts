@@ -6,7 +6,10 @@
  * file directly instead of guessing URLs from the page structure.
  */
 
-const FILE_HINT = /\.(pdf|xlsx?|csv|zip|json)(?:$|[?#])/i
+// Only formats the fetch pipeline can turn into readable rows. A workbook
+// converts to its first sheet, which for statistics publishers is usually a
+// table-of-contents, so advertising it sends the model after a dead end.
+const FILE_HINT = /\.(pdf|csv|txt)(?:$|[?#])/i
 const EXCLUDED_HINT = /\.(jpe?g|png|gif|svg|webp|mp3|mp4|css|js|ico)(?:$|[?#])/i
 const RELEVANT_LABEL = /table|data|download|excel|csv|pdf|spreadsheet|附件|下载|表/i
 
