@@ -65,6 +65,40 @@ function readContent(content: unknown): string {
     .join(' ')
 }
 
+const MAX_INLINE_BYTES = 4 * 1024 * 1024
+
+/**
+ * Turn the request into something the endpoint can consume.
+ *
+ * Sending a remote URL asks the provider to fetch it, which fails on hotlink
+ * protection and odd content types, so the bytes are inlined here first and the
+ * remote URL is only a fallback.
+ */
+async function resolveImage(request: VisionRequest, fetchImpl: typeof fetch): Promise<string> {
+  if (request.bytes !== undefined && request.bytes.length > 0) {
+    return `data:${request.mime ?? 'image/png'};base64,${Buffer.from(request.bytes).toString('base64')}`
+  }
+  const remote = request.url?.trim()
+  if (remote === undefined || remote.length === 0) {
+    throw new Error('视觉调用缺少图片地址或字节。')
+  }
+  try {
+    const response = await fetchImpl(remote)
+    if (response.ok) {
+      const type = response.headers.get('content-type') ?? 'image/png'
+      if (type.startsWith('image/')) {
+        const buffer = Buffer.from(await response.arrayBuffer())
+        if (buffer.byteLength > 0 && buffer.byteLength <= MAX_INLINE_BYTES) {
+          return `data:${type.split(';')[0]};base64,${buffer.toString('base64')}`
+        }
+      }
+    }
+  } catch {
+    // fall through: let the provider try the bare URL
+  }
+  return remote
+}
+
 /** Ask a multimodal model about one image. Throws when the call cannot be made. */
 export async function describeImageWithVision(request: VisionRequest): Promise<VisionAnswer> {
   const key = apiKey()
@@ -73,13 +107,8 @@ export async function describeImageWithVision(request: VisionRequest): Promise<V
   const fetchImpl = request.fetchImpl ?? fetch
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), request.timeoutMs ?? DEFAULT_TIMEOUT_MS)
-  const imageUrl = request.url !== undefined && request.url.trim().length > 0
-    ? request.url.trim()
-    : request.bytes !== undefined
-      ? `data:${request.mime ?? 'image/png'};base64,${Buffer.from(request.bytes).toString('base64')}`
-      : undefined
-  if (imageUrl === undefined) throw new Error('视觉调用缺少图片地址或字节。')
   try {
+    const imageUrl = await resolveImage(request, fetchImpl)
     const response = await fetchImpl(`${baseUrl()}/chat/completions`, {
       method: 'POST',
       signal: controller.signal,

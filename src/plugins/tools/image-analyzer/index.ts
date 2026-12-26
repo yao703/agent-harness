@@ -89,7 +89,7 @@ ${seen}`,
         analyzedByUrl.set(url, analysis)
         const visionNote = visionEnabled()
           ? await describeImageWithVision({ url, question: VISION_DESCRIPTION_QUESTION })
-              .then(answer => `视觉直读（模型直读、未经核验；涉及数值一律以图表/OCR 计算为准）：${answer.text}\n\n`)
+              .then(answer => `视觉直读（图片来源 ${url}；模型直读、未经核验；涉及数值一律以图表/OCR 计算为准）：${answer.text}\n\n`)
               .catch(error => `视觉直读不可用：${error instanceof Error ? error.message : String(error)}\n\n`)
           : ''
         return {
