@@ -15,8 +15,8 @@ import { describeListingPage } from './listing.ts'
 import { WebFetchError } from './types.ts'
 import type { WebFetchOptions, WebFetchOutput } from './types.ts'
 
-const DEFAULT_TIMEOUT_MS = 12_000
-const DEFAULT_MAX_CHARS = 2_000
+const DEFAULT_TIMEOUT_MS = 20_000
+const DEFAULT_MAX_CHARS = 8_000
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
   + 'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
