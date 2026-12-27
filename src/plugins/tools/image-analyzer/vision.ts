@@ -38,7 +38,7 @@ export interface VisionAnswer {
 }
 
 function apiKey(): string | undefined {
-  const key = process.env.GLM_API_KEY ?? process.env.ZHIPU_API_KEY
+  const key = process.env.DSH_VISION_API_KEY ?? process.env.GLM_API_KEY ?? process.env.ZHIPU_API_KEY
   return key !== undefined && key.trim().length > 0 ? key.trim() : undefined
 }
 
@@ -48,11 +48,12 @@ export function visionEnabled(): boolean {
 }
 
 export function visionModel(): string {
-  return process.env.GLM_VISION_MODEL?.trim() || DEFAULT_MODEL
+  return process.env.DSH_VISION_MODEL?.trim() || process.env.GLM_VISION_MODEL?.trim() || DEFAULT_MODEL
 }
 
 function baseUrl(): string {
-  return (process.env.GLM_BASE_URL?.trim() || DEFAULT_BASE_URL).replace(/\/+$/, '')
+  const configured = process.env.DSH_VISION_BASE_URL?.trim() || process.env.GLM_BASE_URL?.trim() || DEFAULT_BASE_URL
+  return configured.replace(/\/+$/, '')
 }
 
 function readContent(content: unknown): string {

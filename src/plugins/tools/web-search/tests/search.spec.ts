@@ -257,9 +257,10 @@ describe('searchWeb failover', () => {
     ])
     const output = await searchWeb('湛江 天气', { ...BOCHA_OPTIONS, fetch: fetchImpl })
     expect(output.results[0]?.url).toBe('https://bocha.example/a')
-    expect(warn).toHaveBeenCalledTimes(2)
+    expect(warn).toHaveBeenCalledTimes(3)
     expect(String(warn.mock.calls[0]?.[0])).toContain('Firecrawl')
     expect(String(warn.mock.calls[1]?.[0])).toContain('DeepSeek')
+    expect(String(warn.mock.calls[2]?.[0])).toContain('AnySearch')
   })
 
   it('adds definition hints to slang queries', async () => {
@@ -365,11 +366,10 @@ describe('searchWeb failover', () => {
     expect(output.results.map(result => result.url)).toEqual([
       'https://anysearch.example/a',
     ])
-    expect(warn).toHaveBeenCalledTimes(3)
+    expect(warn).toHaveBeenCalledTimes(2)
     const messages = warn.mock.calls.map(call => String(call[0])).join(' | ')
     expect(messages).toContain('Firecrawl')
     expect(messages).toContain('DeepSeek')
-    expect(messages).toContain('AnySearch')
   })
 
   it('falls back to DuckDuckGo Lite when Bocha, DeepSeek, and AnySearch fail', async () => {

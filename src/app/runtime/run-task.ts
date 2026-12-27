@@ -72,7 +72,11 @@ const MAX_TOOL_ROUNDS = 12
 // The platform stops a question at 180s, and the final answer is a model round
 // of its own: table answers have run ~50s. Stop retrieval early enough that
 // writing the answer still fits.
-const QUESTION_BUDGET_MS = 125_000
+const QUESTION_BUDGET_MS = 115_000
+/** Hard wall-clock ceiling covering the final answer round; the platform kills at 180s. */
+const HARD_LIMIT_MS = 168_000
+/** Retries when the model returns neither text nor tool calls. */
+const MAX_EMPTY_RETRIES = 2
 /** Below this the call cannot finish usefully, so it is not dispatched at all. */
 const MIN_TOOL_CALL_MS = 10_000
 /** Independent calls in one round overlap; capped to stay polite to providers. */
@@ -126,6 +130,7 @@ export async function runPromptLoop(options: RunPromptLoopOptions): Promise<stri
   const questionStartedAt = Date.now()
   let finalAnswer = ''
   let rounds = 0
+  let emptyRetries = 0
 
   options.trace.append({
     turn,
@@ -146,7 +151,7 @@ export async function runPromptLoop(options: RunPromptLoopOptions): Promise<stri
         role: 'user',
         content: '[不能再调用任何工具。请立即基于上面已获取到的全部信息给出最终答案：直接输出答案本身，不要留空，不要解释检索过程。]',
       })
-      const finalRound = await streamRound(options.adapter, working, [])
+      const finalRound = await streamRound(options.adapter, working, [], remainingHardMs(questionStartedAt))
       finalAnswer = finalRound.text
       options.trace.append({
         turn,
@@ -158,7 +163,7 @@ export async function runPromptLoop(options: RunPromptLoopOptions): Promise<stri
     }
     rounds += 1
 
-    const round = await streamRound(options.adapter, working, tools)
+    const round = await streamRound(options.adapter, working, tools, remainingHardMs(questionStartedAt))
     finalAnswer = round.text
     options.trace.append({
       turn,
@@ -167,7 +172,19 @@ export async function runPromptLoop(options: RunPromptLoopOptions): Promise<stri
       content: round.text,
     })
 
-    if (round.toolCalls.length === 0) break
+    if (round.toolCalls.length === 0) {
+      if (
+        round.text.trim().length === 0
+        && emptyRetries < MAX_EMPTY_RETRIES
+        && Date.now() - questionStartedAt < QUESTION_BUDGET_MS
+      ) {
+        emptyRetries += 1
+        console.error('[模型返回空响应，重试一次。]')
+        working.push({ role: 'user', content: '[上一轮没有返回任何内容。请直接给出最终答案。]' })
+        continue
+      }
+      break
+    }
 
     working.push({
       role: 'assistant',
@@ -228,10 +245,14 @@ export async function runPromptLoop(options: RunPromptLoopOptions): Promise<stri
   return trimmed.length > 0 ? trimmed : EMPTY_ANSWER_FALLBACK
 }
 
+function remainingHardMs(questionStartedAt: number): number {
+  return Math.max(3_000, HARD_LIMIT_MS - (Date.now() - questionStartedAt))
+}
 async function streamRound(
   adapter: DeepSeekAdapter,
   messages: readonly DeepSeekChatMessage[],
   tools: readonly DeepSeekToolDefinition[],
+  timeoutMs?: number,
 ): Promise<CompletionRound> {
   const pending = new Map<number, ToolCallAccumulator>()
   let text = ''
@@ -239,28 +260,48 @@ async function streamRound(
     messages,
     ...(tools.length === 0 ? {} : { tools }),
   }
-
-  for await (const chunk of adapter.streamChat(request)) {
-    for (const choice of chunk.choices) {
-      if (choice.index !== 0) continue
-
-      for (const call of choice.delta.toolCalls ?? []) {
-        const accumulator = pending.get(call.index)
-          ?? { id: '', name: '', arguments: '' }
-        if (call.id !== undefined && call.id.length > 0) accumulator.id = call.id
-        if (call.function?.name !== undefined) accumulator.name += call.function.name
-        if (call.function?.arguments !== undefined) {
-          accumulator.arguments += call.function.arguments
-        }
-        pending.set(call.index, accumulator)
-      }
-
-      const delta = choice.delta.content
-      if (delta === undefined || delta.length === 0) continue
-      text += delta
+  const iterator = adapter.streamChat(request)[Symbol.asyncIterator]()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeoutHit = new Promise<'timeout'>(resolve => {
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => resolve('timeout'), timeoutMs)
     }
+  })
+  try {
+    while (true) {
+      const nextPromise = iterator.next()
+      nextPromise.catch(() => undefined)
+      const step = timeoutMs === undefined
+        ? await nextPromise
+        : await Promise.race([nextPromise, timeoutHit])
+      if (step === 'timeout') {
+        console.error(`[模型调用超过 ${Math.round((timeoutMs ?? 0) / 1000)} 秒上限，提前收尾。]`)
+        break
+      }
+      if (step.done === true) break
+      const chunk = step.value
+      for (const choice of chunk.choices) {
+        if (choice.index !== 0) continue
+        for (const call of choice.delta.toolCalls ?? []) {
+          const accumulator = pending.get(call.index)
+            ?? { id: '', name: '', arguments: '' }
+          if (call.id !== undefined && call.id.length > 0) accumulator.id = call.id
+          if (call.function?.name !== undefined) accumulator.name += call.function.name
+          if (call.function?.arguments !== undefined) {
+            accumulator.arguments += call.function.arguments
+          }
+          pending.set(call.index, accumulator)
+        }
+        const delta = choice.delta.content
+        if (delta === undefined || delta.length === 0) continue
+        text += delta
+      }
+    }
+  } catch (error) {
+    console.error(`[模型调用失败：${error instanceof Error ? error.message : String(error)}]`)
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
-
   return { text, toolCalls: finalizeToolCalls(pending) }
 }
 

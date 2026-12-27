@@ -77,6 +77,8 @@ const ANYSEARCH_ENDPOINT = 'https://api.anysearch.com/v1/search'
 const DUCKDUCKGO_LITE_ENDPOINT = 'https://lite.duckduckgo.com/lite/'
 const DEFAULT_MAX_RESULTS = 5
 const DEFAULT_TIMEOUT_MS = 12_000
+/** Wall-clock cap for one whole search, across all fallback providers. */
+const DEFAULT_OVERALL_TIMEOUT_MS = 18_000
 const DUCKDUCKGO_MAX_ATTEMPTS = 2
 const DUCKDUCKGO_RETRY_DELAY_MS = 250
 const MAX_QUERY_LENGTH = 400
@@ -147,16 +149,22 @@ export async function searchWeb(
   const providers: readonly Provider[] = [
     { name: 'Firecrawl', search: () => searchFirecrawl(providerQuery, context) },
     { name: 'DeepSeek', search: () => searchDeepSeek(providerQuery, context) },
-    { name: 'Bocha', search: () => searchBocha(providerQuery, context) },
     { name: 'AnySearch', search: () => searchAnySearch(providerQuery, context) },
+    { name: 'Bocha', search: () => searchBocha(providerQuery, context) },
     { name: 'DuckDuckGo Lite', search: () => searchDuckDuckGoLite(providerQuery, context) },
   ]
 
   const failures: string[] = []
   let emptyResults: WebSearchResult[] | undefined
+  const overallDeadline = Date.now() + DEFAULT_OVERALL_TIMEOUT_MS
   for (const [index, provider] of providers.entries()) {
+    const leftMs = overallDeadline - Date.now()
+    if (leftMs < 1_000) {
+      failures.push(`${provider.name}: skipped (overall search timeout ${DEFAULT_OVERALL_TIMEOUT_MS}ms exceeded)`)
+      break
+    }
     try {
-      const results = await provider.search()
+      const results = await withSearchDeadline(provider.search(), leftMs)
       if (results.length > 0) {
         return { query: normalizedQuery, results, resultCount: results.length }
       }
@@ -903,6 +911,16 @@ function resolveEndpoint(endpoint: string): string {
   return parsed.toString()
 }
 
+function withSearchDeadline<T>(pending: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`search deadline (${Math.round(ms / 1000)}s) exceeded`)), ms)
+  })
+  pending.catch(() => undefined)
+  return Promise.race([pending, expired]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer)
+  })
+}
 function resolveApiKey(value: string | undefined, name: string, provider: string): string {
   const apiKey = (value ?? process.env[name] ?? '').trim()
   if (apiKey.length === 0) {

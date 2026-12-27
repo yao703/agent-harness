@@ -29,6 +29,10 @@ function applyConnectionOverride(
     throw new Error('Options --baseurl and --key must be provided together.')
   }
 
+  // 平台 --baseurl/--key 下发的连接同时接管视觉等辅助模型调用，禁止再打第三方大模型。
+  process.env['DSH_VISION_BASE_URL'] = baseUrl
+  process.env['DSH_VISION_API_KEY'] = apiKey
+  process.env['DSH_VISION_MODEL'] = loadedConfig.config.model.name
   return {
     ...loadedConfig,
     config: {
