@@ -69,7 +69,14 @@ const MAX_TOOL_ROUNDS = 12
  * killed run scores nothing, so stop searching early enough that the final
  * answer -- which can take 30s+ on a large context -- still finishes in time.
  */
-const QUESTION_BUDGET_MS = 120_000
+// The platform stops a question at 180s, and the final answer is a model round
+// of its own: table answers have run ~50s. Stop retrieval early enough that
+// writing the answer still fits.
+const QUESTION_BUDGET_MS = 125_000
+/** Below this the call cannot finish usefully, so it is not dispatched at all. */
+const MIN_TOOL_CALL_MS = 10_000
+/** Independent calls in one round overlap; capped to stay polite to providers. */
+const TOOL_CALL_CONCURRENCY = 3
 const EMPTY_ANSWER_FALLBACK = '基于现有信息无法确定'
 
 /** Run one prompt and return its final answer with the trace location. */
@@ -168,26 +175,53 @@ export async function runPromptLoop(options: RunPromptLoopOptions): Promise<stri
       toolCalls: round.toolCalls,
     })
 
-    for (const call of round.toolCalls) {
-      const startedAt = Date.now()
-      const remainingMs = QUESTION_BUDGET_MS - (startedAt - questionStartedAt)
-      const result = await awaitWithBudget(executeToolCall(options.tools, call), remainingMs)
-      const endedAt = Date.now()
+    const toolCalls = round.toolCalls
+    const outcomes: { content: string; isError?: boolean; startedAt: number; endedAt: number }[] = []
+    let nextCall = 0
+    const worker = async (): Promise<void> => {
+      while (nextCall < toolCalls.length) {
+        const index = nextCall
+        nextCall += 1
+        const call = toolCalls[index]
+        const startedAt = Date.now()
+        const remainingMs = QUESTION_BUDGET_MS - (startedAt - questionStartedAt)
+        const result = remainingMs >= MIN_TOOL_CALL_MS
+          ? await awaitWithBudget(executeToolCall(options.tools, call), remainingMs)
+          : {
+              content: JSON.stringify({
+                error: `本题仅剩 ${Math.round(remainingMs / 1000)} 秒，不足以完成该调用，未发起请求。请基于已有信息给出最终答案。`,
+              }),
+              isError: true,
+            }
+        outcomes[index] = {
+          content: result.content,
+          isError: result.isError,
+          startedAt,
+          endedAt: Date.now(),
+        }
+      }
+    }
+    const workers = Math.max(1, Math.min(TOOL_CALL_CONCURRENCY, toolCalls.length))
+    await Promise.all(Array.from({ length: workers }, () => worker()))
+    for (let index = 0; index < toolCalls.length; index += 1) {
+      const call = toolCalls[index]
+      const outcome = outcomes[index]!
       options.trace.append({
         turn,
-        time: startedAt,
-        endTime: endedAt,
+        time: outcome.startedAt,
+        endTime: outcome.endedAt,
         role: 'tool',
         name: call.function.name,
         arguments: traceToolArguments(call.function.arguments),
-        result: traceToolResult(result.content),
+        result: traceToolResult(outcome.content),
       })
       working.push({
         role: 'tool',
-        content: result.content,
+        content: outcome.content,
         toolCallId: call.id,
       })
     }
+
   }
 
   const trimmed = finalAnswer.trim()
