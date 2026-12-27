@@ -55,3 +55,6 @@ trace-*.jsonl
 probe_*.mts
 patch_*.py
 *.log
+
+trace-*.jsonl
+tmp_*.ts
