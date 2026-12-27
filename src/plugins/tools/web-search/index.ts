@@ -106,7 +106,7 @@ async function prefetchPage(
   try {
     const page = await fetchWebPage(url, {
       maxChars: 1_500,
-      timeoutMs: 12_000,
+      timeoutMs: 6_000,
       ...(signal === undefined ? {} : { signal }),
     })
     return `${page.title}\n${page.text}`

@@ -12,7 +12,7 @@ import { nativeFetch } from '../../providers/deepseek/transport.ts'
 import { cleanHtml, cleanPlainText } from './html.ts'
 import { collectDataFiles, describeDataFiles } from './data-files.ts'
 import { describeHostBlock, rememberHostFailure } from './host-memory.ts'
-import { isAssetUrl, unwrapReaderProxy } from './url-kind.ts'
+import { isAssetUrl, looksLikeSpaShell, unwrapReaderProxy } from './url-kind.ts'
 import { describeListingPage } from './listing.ts'
 import { scrapeWithFirecrawl } from './scrape.ts'
 import { WebFetchError } from './types.ts'
@@ -333,6 +333,13 @@ async function fetchDirect(
     const fileNote = describeDataFiles(collectDataFiles(body, target))
 
     const finalUrl = response.url.length > 0 ? response.url : target
+    if (looksLikeSpaShell(body, cleaned.textLength)) {
+      rememberHostFailure(target, 'shell', '前端渲染空壳，静态抓取无正文')
+      throw new WebFetchError(
+        'UNSUPPORTED_CONTENT',
+        '该页面由前端脚本渲染，静态抓取没有正文。',
+      )
+    }
     if (isBlockedPublicPage(target, finalUrl, cleaned.title, body, cleaned.textLength)) {
       throw new WebFetchError(
         'BLOCKED',

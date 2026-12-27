@@ -20,3 +20,10 @@ export function unwrapReaderProxy(url: string): string {
 export function isAssetUrl(url: string): boolean {
   return ASSET_HINT.test(url)
 }
+
+/** Whether a response is a script-rendered shell with no server-side text. */
+export function looksLikeSpaShell(html: string, textLength: number): boolean {
+  if (textLength >= 400) return false
+  if (html.length > 20000) return true
+  return /__NEXT_DATA__|__NUXT__|id=.root.|id=.app./.test(html)
+}
