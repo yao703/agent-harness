@@ -313,10 +313,9 @@ async function connectTarget(
   signal: AbortSignal | undefined,
 ): Promise<Socket | tls.TLSSocket> {
   if (endpoint.protocol === 'http:') {
-    if (proxy === undefined) {
-      return await connectTcp(endpoint.hostname, port, timeoutMs, signal)
-    }
-    return await openProxyTunnel(proxy, endpoint.hostname, port, timeoutMs, signal)
+    // Plain-HTTP targets bypass the TLS-inspecting runner proxy: tunneling
+    // cleartext through CONNECT:80 makes the proxy reject the connection.
+    return await connectTcp(endpoint.hostname, port, timeoutMs, signal)
   }
   return await connectTls(endpoint.hostname, port, proxy, timeoutMs, signal)
 }
