@@ -37,7 +37,7 @@ function anchorText(raw: string): string {
 function kindOf(path: string): string {
   const match = /\.([a-z0-9]{2,5})(?:$|[?#])/i.exec(path)
   if (match === null) return 'file'
-  const kind = match[1].toLowerCase()
+  const kind = (match[1] ?? '').toLowerCase()
   return kind === 'xls' ? 'xlsx' : kind
 }
 
@@ -52,7 +52,7 @@ export function collectDataFiles(html: string, pageUrl: string): DataFileLink[] 
   const seen = new Set<string>()
   const files: DataFileLink[] = []
   for (const match of html.matchAll(ANCHOR_PATTERN)) {
-    const href = match[1].trim()
+    const href = (match[1] ?? '').trim()
     if (href.length === 0 || href.startsWith('#')) continue
     let resolved: URL
     try {
@@ -66,7 +66,7 @@ export function collectDataFiles(html: string, pageUrl: string): DataFileLink[] 
     if (seen.has(key)) continue
     seen.add(key)
     const kind = kindOf(path)
-    const label = anchorText(match[2]).slice(0, 120)
+    const label = anchorText(match[2] ?? '').slice(0, 120)
     files.push({ label: label.length > 0 ? label : kind.toUpperCase(), url: key, kind })
   }
   return files

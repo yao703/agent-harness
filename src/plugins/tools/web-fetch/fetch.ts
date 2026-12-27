@@ -217,7 +217,6 @@ async function fetchDirect(
   const target = normalizeFetchUrl(url)
   const fetchImpl = options.fetch ?? nativeFetch
   const timeoutMs = resolvePositive(options.timeoutMs, DEFAULT_TIMEOUT_MS)
-  const maxChars = resolvePositive(options.maxChars, DEFAULT_MAX_CHARS)
   const blockedHost = describeHostBlock(target)
   if (blockedHost !== undefined) {
     throw new WebFetchError('HOST_BLOCKED', blockedHost)
@@ -383,10 +382,10 @@ function extractPublicImageUrls(body: string, baseUrl: string): string[] {
   }
 
   const imgMatches = body.matchAll(/<img[^>]+(?:src|srcset)=["']([^"']+)["']/gi)
-  for (const match of imgMatches) add(match[1])
+  for (const match of imgMatches) add(match[1] ?? '')
 
   const markdownMatches = body.matchAll(/!\[[^\]]*\]\((https?:[^)\s]+)/gi)
-  for (const match of markdownMatches) add(match[1])
+  for (const match of markdownMatches) add(match[1] ?? '')
 
   return [...urls].filter(url => /^https?:\/\//i.test(url)).slice(0, 8)
 }

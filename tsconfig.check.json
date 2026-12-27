@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.host.json",
+  "compilerOptions": {
+    "composite": false,
+    "incremental": false,
+    "noEmit": true,
+    "skipLibCheck": true
+  },
+  "include": [
+    "src/plugins/tools/web-fetch/**/*.ts",
+    "src/plugins/tools/web-search/**/*.ts"
+  ],
+  "references": []
+}

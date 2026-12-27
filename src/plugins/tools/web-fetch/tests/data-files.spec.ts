@@ -8,8 +8,8 @@ describe('data file links', () => {
     const html = '<a href="/files/table21.pdf">Table 21 (PDF)</a>'
     const files = collectDataFiles(html, page)
     expect(files).toHaveLength(1)
-    expect(files[0].url).toBe('https://ohss.dhs.gov/files/table21.pdf')
-    expect(files[0].kind).toBe('pdf')
+    expect(files[0]!.url).toBe('https://ohss.dhs.gov/files/table21.pdf')
+    expect(files[0]!.kind).toBe('pdf')
   })
 
   it('skips formats the fetcher cannot read as rows', () => {
@@ -32,7 +32,7 @@ describe('data file links', () => {
       '<a href="/a.pdf">Annual report</a>',
       '<a href="/b.csv">Table 21 download</a>',
     ].join('')
-    expect(collectDataFiles(html, page)[0].url).toContain('b.csv')
+    expect(collectDataFiles(html, page)[0]!.url).toContain('b.csv')
   })
 
   it('formats a header the model can act on', () => {

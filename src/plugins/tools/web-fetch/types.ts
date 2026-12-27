@@ -25,6 +25,7 @@ export type WebFetchErrorCode =
   | 'UNSUPPORTED_CONTENT'
   | 'ASSET_URL'
   | 'HOST_BLOCKED'
+  | 'BLOCKED'
 
 /** A user-safe web fetch failure. */
 export class WebFetchError extends Error {

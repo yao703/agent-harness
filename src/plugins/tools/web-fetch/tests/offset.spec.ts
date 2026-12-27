@@ -31,7 +31,7 @@ describe('web fetch progressive disclosure', () => {
     const second = await fetchWebPage('https://example.test/long', {
       fetch: fetchImpl,
       maxChars: 500,
-      offset: first.nextOffset,
+      offset: first.nextOffset!,
     })
     expect(second.text.length).toBe(500)
     expect(second.text).not.toBe(first.text)

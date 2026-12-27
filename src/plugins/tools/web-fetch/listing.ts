@@ -112,12 +112,6 @@ function columnKey(url: string, rows: readonly ListingRow[]): string {
   return parsed.hostname + parsed.pathname.replace(/\/[^/]*$/, '')
 }
 
-function tagOf(row: ListingRow): string {
-  if (!row.forwarded) return '原创'
-  if (row.forwardFrom === '') return '转发(未标注来源)'
-  if (isCollege(row.forwardFrom)) return '转发自' + row.forwardFrom
-  return '转发自' + row.forwardFrom + '(非学院)'
-}
 
 /** Summarize one listing page and keep a per-column running tally. */
 function cumulativeLine(
@@ -153,9 +147,7 @@ export function describeListingPage(url: string, html: string): string {
   const college = all.filter(row => row.forwarded && row.forwardFrom !== '' && isCollege(row.forwardFrom)).length
   const otherUnit = all.filter(row => row.forwarded && row.forwardFrom !== '' && !isCollege(row.forwardFrom)).length
   const untagged = all.length - original - college - otherUnit
-  const pageDates = rows.map(row => row.date).sort()
   const allDates = all.map(row => row.date).sort()
-  const preview = rows.slice(0, 8).map(row => row.date + ' [' + tagOf(row) + '] ' + row.title.slice(0, 70))
   const months = new Map<string, { total: number; own: number }>()
   for (const row of all) {
     const month = row.date.slice(0, 7)
@@ -165,10 +157,6 @@ export function describeListingPage(url: string, html: string): string {
     if (!fromCollege) bucket.own += 1
     months.set(month, bucket)
   }
-  const monthLine = [...months.entries()]
-    .sort((left, right) => left[0].localeCompare(right[0]))
-    .map(([month, bucket]) => month + ' 共' + bucket.total + '(本院' + bucket.own + ')')
-    .join(' | ')
   const monthOwnLine = [...months.entries()]
     .sort((left, right) => left[0].localeCompare(right[0]))
     .map(([month, bucket]) => month + ' ' + bucket.own + ' 条')
