@@ -12,6 +12,7 @@ import { nativeFetch } from '../../providers/deepseek/transport.ts'
 import { cleanHtml, cleanPlainText } from './html.ts'
 import { collectDataFiles, describeDataFiles } from './data-files.ts'
 import { describeHostBlock, rememberHostFailure } from './host-memory.ts'
+import { isAssetUrl, unwrapReaderProxy } from './url-kind.ts'
 import { describeListingPage } from './listing.ts'
 import { scrapeWithFirecrawl } from './scrape.ts'
 import { WebFetchError } from './types.ts'
@@ -48,6 +49,13 @@ export async function fetchWebPage(
   options: WebFetchOptions = {},
 ): Promise<WebFetchOutput> {
   const target = normalizeFetchUrl(url)
+  const unwrapped = unwrapReaderProxy(target)
+  if (isAssetUrl(unwrapped)) {
+    throw new WebFetchError(
+      'ASSET_URL',
+      '该 URL 是图片或媒体资源，web_fetch 只能读网页文本；需要看图请改用 image_analyzer。',
+    )
+  }
   const maxChars = resolvePositive(options.maxChars, DEFAULT_MAX_CHARS)
   const offset = resolveOffset(options.offset)
   let page = readPageCache(target)
@@ -212,7 +220,7 @@ async function fetchDirect(
   const maxChars = resolvePositive(options.maxChars, DEFAULT_MAX_CHARS)
   const blockedHost = describeHostBlock(target)
   if (blockedHost !== undefined) {
-    throw new WebFetchError('UNREACHABLE_HOST', blockedHost)
+    throw new WebFetchError('HOST_BLOCKED', blockedHost)
   }
   const parentSignal = options.signal
 
@@ -260,6 +268,9 @@ async function fetchDirect(
       throw failure
     }
 
+    if (response.status === 403 || response.status === 429 || response.status === 503) {
+      rememberHostFailure(target, 'blocked', 'HTTP 403/429/503 拒绝访问或反爬')
+    }
     if (response.status === 502) {
       rememberHostFailure(target, 'gateway', 'HTTP 502 网关错误')
     }

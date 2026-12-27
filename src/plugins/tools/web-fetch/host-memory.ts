@@ -10,7 +10,7 @@
 const HOST_TTL_MS = 15 * 60 * 1000
 const MAX_ENTRIES = 200
 
-type FailureKind = 'transport' | 'timeout' | 'gateway'
+type FailureKind = 'transport' | 'timeout' | 'gateway' | 'blocked' | 'shell'
 
 interface HostFailure {
   readonly hard: boolean
@@ -36,7 +36,7 @@ export function rememberHostFailure(url: string, kind: FailureKind, reason: stri
   if (host === undefined) return
   const previous = failures.get(host)
   const count = (previous?.failures ?? 0) + 1
-  const hard = kind !== 'timeout' || count >= 2
+  const hard = (kind !== 'timeout' && kind !== 'blocked' && kind !== 'shell') || count >= 2
   failures.delete(host)
   failures.set(host, { hard, reason, failures: count, at: Date.now() })
   if (failures.size > MAX_ENTRIES) {
